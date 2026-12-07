@@ -63,7 +63,7 @@ services:
     logging: *logging
 
   zigbee2mqtt:
-    image: koenkk/zigbee2mqtt:2.14.3
+    image: koenkk/zigbee2mqtt:2.14.4
     restart: unless-stopped
     # Run as the deploy user so the data dir stays editable; dialout (gid 20) gives the serial port.
     user: "${PUID:-1000}:${PGID:-1000}"
