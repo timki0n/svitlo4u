@@ -1,0 +1,14 @@
+menu "Svitlo4U hub"
+
+    config HUB_DEBUG
+        bool "Debug build"
+        default n
+        help
+            The hub kept at the bench: the radio's hardware counters in the journal of the plug's
+            silences, every console command (the server's address, Wi-Fi, the watchdog's tests)
+            and `build: debug` in the reports, so the core offers it debug images only.
+            Off: the production build — the reports the core needs, the journal without the
+            radio's registers, and a console that only tells the status and takes an identity
+            once.
+
+endmenu

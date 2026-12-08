@@ -1,11 +1,15 @@
 // USB console (115200, any terminal): factory provisioning and diagnostics, one command per line.
+// The production build knows only `status`, `reboot` and — while the hub has no identity yet —
+// `provision`: whoever plugs a cable into someone's hub learns its state and nothing else, and
+// cannot point it at another server or give it another name. The rest is the debug build's.
 //   status                     what the hub knows
 //   provision <dev> <secret>   identity, as in config/sites.yaml and deploy/.env (set when flashed)
 //   server <url|default>       report URL (default https://svitlo4u.info/iot/hub)
 //   wifi <ssid> <password>     home Wi-Fi without the setup page (no spaces in the name)
-//   wifi-forget | portal | pair | plug-forget | reboot
+//   wifi-forget | portal | work | pair | plug-forget | reboot   (portal/work: into the setup page and back)
 //   test loop-stuck|wifi-lost|kick-stuck   break the hub the way the watchdog (watch.c) must fix
 //   test beacon-lost|conn-dead             lose the router as it really goes; kill the kept connection
+//   test setup-again                       as if the start's search found no plug: back to the page
 //   sleep on|off               Wi-Fi sleeping between beacons (the default) or always listening
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,6 +22,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hub.h"
+#include "sdkconfig.h"
 
 static void out(const char *s) { usb_serial_jtag_write_bytes(s, strlen(s), pdMS_TO_TICKS(500)); }
 
@@ -35,8 +40,8 @@ static void status(void) {
     zb_status(&p);
     const char *ws[] = {"not set", "connecting", "connected", "failing"};
     const char *ss[] = {"no report yet", "ok", "failing", "rejected (check id/secret)"};
-    outf("\r\n%s fw %s, up %.0f s, reset %s\r\n", g_cfg.dev[0] ? g_cfg.dev : "(not provisioned)", hub_fw_version(),
-         hub_up(), hub_reset_reason());
+    outf("\r\n%s fw %s (%s build), up %.0f s, reset %s\r\n", g_cfg.dev[0] ? g_cfg.dev : "(not provisioned)",
+         hub_fw_version(), HUB_BUILD, hub_up(), hub_reset_reason());
     wifi_ap_record_t ap;
     bool has_ap = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
     outf("wifi: %s%s%s (reason %u)%s", ws[net_wifi_state()], g_cfg.ssid[0] ? " to " : "", g_cfg.ssid,
@@ -61,7 +66,7 @@ static void status(void) {
     outf("radio gaps (the link, not the mains): %lu, longest %.1f s; off after %lu s of silence (signal %.0f dBm)\r\n",
          (unsigned long)p.link_gaps, p.longest_gap_ms / 1000.0, (unsigned long)(p.confirm_ms / 1000),
          p.has_rssi_avg ? p.rssi_avg : 0.0f);
-    static char diag[600];
+    static char diag[900];
     watch_describe(diag, sizeof(diag));
     out(diag);
     out("\r\n");
@@ -82,9 +87,21 @@ static void run(char *line) {
         status();
     } else if (!strcmp(cmd, "provision") && a && b && strlen(a) < sizeof(g_cfg.dev) &&
                strlen(b) < sizeof(g_cfg.secret)) {
+#if !CONFIG_HUB_DEBUG
+        if (config_provisioned()) {
+            out("\r\nthis hub has its identity already\r\n");
+            return;
+        }
+#endif
         config_save_identity(a, b);
         out("\r\nidentity saved\r\n");
         report_kick();
+    } else if (!strcmp(cmd, "reboot")) {
+        out("\r\nrebooting\r\n");
+        hub_note_restart("console");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+#if CONFIG_HUB_DEBUG
     } else if (!strcmp(cmd, "server") && a) {
         config_save_server(strcmp(a, "default") ? a : "");
         outf("\r\nserver: %s\r\n", g_cfg.server);
@@ -99,26 +116,32 @@ static void run(char *line) {
     } else if (!strcmp(cmd, "portal")) {
         out("\r\nrestarting into the setup page\r\n");
         hub_restart_into(true, false);
+    } else if (!strcmp(cmd, "work")) {
+        out("\r\nrestarting into the normal mode\r\n");
+        hub_restart_into(false, false);
+    } else if (!strcmp(cmd, "test") && a && !strcmp(a, "setup-again")) {
+        out("\r\ntest setup-again: as if the search for a plug found none\r\n");
+        zb_test_setup_again();
     } else if (!strcmp(cmd, "pair")) {
         zb_open_pairing();
         out("\r\npairing open for 180 s\r\n");
     } else if (!strcmp(cmd, "plug-forget")) {
         zb_forget_plug();
         out("\r\nplug forgotten\r\n");
-    } else if (!strcmp(cmd, "reboot")) {
-        out("\r\nrebooting\r\n");
-        hub_note_restart("console");
-        vTaskDelay(pdMS_TO_TICKS(200));
-        esp_restart();
     } else if (!strcmp(cmd, "test") && a && watch_test(a)) {
         outf("\r\ntest %s: watch the log\r\n", a);
     } else if (!strcmp(cmd, "sleep") && a && (!strcmp(a, "on") || !strcmp(a, "off"))) {
         outf("\r\nWi-Fi sleep %s: %s (until the restart)\r\n", a, net_wifi_sleep(!strcmp(a, "on")) ? "ok" : "refused");
     } else {
         out("\r\ncommands: status | provision <dev> <secret> | server <url|default> | wifi <ssid> <pass> |"
-            " wifi-forget | portal | pair | plug-forget | reboot | sleep on|off |"
-            " test loop-stuck|wifi-lost|kick-stuck|beacon-lost|conn-dead\r\n");
+            " wifi-forget | portal | work | pair | plug-forget | reboot | sleep on|off |"
+            " test loop-stuck|wifi-lost|kick-stuck|beacon-lost|conn-dead|setup-again\r\n");
     }
+#else
+    } else {
+        out("\r\ncommands: status | reboot | provision <dev> <secret> (a hub without an identity)\r\n");
+    }
+#endif
 }
 
 static void console_task(void *arg) {

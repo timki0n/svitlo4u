@@ -40,6 +40,7 @@ extern const char portal_html_end[] asm("_binary_portal_html_end");
 static volatile wifi_state_t wifi_state = WIFI_NONE;
 static volatile uint16_t wifi_reason;
 static volatile uint32_t wifi_event_at, wifi_up_at; // the last Wi-Fi/IP event handled, the last IP
+static volatile uint32_t wifi_lost_at;              // the hub last took a working Wi-Fi for lost
 static volatile uint32_t disconnects;               // «disconnected» events handled
 static volatile bool attempt;                       // a connect is running, its result has not come
 static volatile bool associated;                    // the router took the hub (the address may follow)
@@ -65,12 +66,16 @@ wifi_state_t net_wifi_state(void) { return wifi_state; }
 uint16_t net_wifi_reason(void) { return wifi_reason; }
 uint32_t net_wifi_event_ms(void) { return wifi_event_at; }
 uint32_t net_wifi_up_ms(void) { return wifi_up_at; }
+uint32_t net_wifi_down_ms(void) { return wifi_lost_at; }
 bool net_portal_active(void) { return portal_on; }
 
 // ---------------------------------------------------------------------------------------------
 // Station
 
 static bool zigbee_mode; // normal mode: Zigbee shares the radio
+// The first connect waits for the Zigbee network this long from the start at most (connect_now).
+#define ZB_FIRST_WAIT_MS 20000
+static bool zb_ready; // the wait is over: the network is up, or the hub gave up waiting
 
 /**
  * Radio sharing in the normal mode. By default Zigbee frames are low priority and Wi-Fi swallows
@@ -117,6 +122,23 @@ static void connect_now(void *arg) {
     uint32_t now = hub_ms();
     if (wifi_state == WIFI_CONNECTED) return;                 // a retry set before it came up
     if (attempt && now - attempt_at < ATTEMPT_MAX_MS) return; // one is running
+    // The first connect waits for the Zigbee network (ZB_FIRST_WAIT_MS). Forming one starts with an
+    // energy scan of the channels, and on ESP-IDF 5.5.6 a scan that Wi-Fi interrupts never ends: the
+    // driver does not enable the interrupt for that case and the C6 Zigbee library has no handler
+    // for it either, so the radio stays in its «scanning» state for good (2026-11-27, the bench's
+    // second hub: no network after an hour; state ED, one ED scan broken by coexistence). A
+    // network restored after a restart needs no scan: it is up within a second.
+    if (zigbee_mode && !zb_ready) {
+        if (!zb_network_up() && now < ZB_FIRST_WAIT_MS) {
+            wifi_state = WIFI_CONNECTING;
+            esp_timer_stop(reconnect_timer);
+            esp_timer_start_once(reconnect_timer, 250 * 1000);
+            return;
+        }
+        zb_ready = true;
+        if (!zb_network_up()) ESP_LOGW(TAG, "Wi-Fi: Zigbee is not up after %lu s: connecting anyway",
+                                       (unsigned long)(ZB_FIRST_WAIT_MS / 1000));
+    }
     wifi_state = WIFI_CONNECTING;
     // Connecting needs the defaults (a missed drop leaves the connected ones: 2026-11-17 the connect
     // then failed without a word, «Coexist: Wi-Fi connect fail»), and the radio to itself: reads of
@@ -153,6 +175,7 @@ static void link_down(uint16_t reason, bool was_up) {
         drops++;
         drop_reason = reason;
         down_at = hub_ms();
+        wifi_lost_at = down_at; // no event may have said so: the watchdog counts its 5 minutes from here
         backoff_ms = RETRY_FIRST_MS;
         quick_left = QUICK_TRIES;
         wifi_state = WIFI_CONNECTING;
@@ -278,6 +301,7 @@ void net_wifi_set(const char *ssid, const char *pass) {
     attempt = false;
     associated = false;
     wifi_state = WIFI_CONNECTING; // the old network's «disconnected» is not news
+    wifi_lost_at = hub_ms();
     esp_wifi_disconnect();
     connect_now(NULL);
 }
@@ -401,6 +425,8 @@ static esp_err_t status_get(httpd_req_t *req) {
     cJSON *j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "dev", g_cfg.dev[0] ? g_cfg.dev : ap_ssid);
     cJSON_AddStringToObject(j, "fw", hub_fw_version());
+    // Why the hub restarted into this page: the page explains a failed start (HUB_WHY_*).
+    cJSON_AddStringToObject(j, "why", watch_last_restart());
     cJSON_AddBoolToObject(j, "provisioned", config_provisioned());
     cJSON *w = cJSON_AddObjectToObject(j, "wifi");
     const char *ws[] = {"none", "connecting", "connected", "failed"};

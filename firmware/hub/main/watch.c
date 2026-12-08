@@ -14,7 +14,8 @@
 //    down for hours, and that is not the hub's to fix);
 //  - a reconnect that hangs (a stuck Wi-Fi driver) or brings no Wi-Fi event in a minute → restart;
 //  - Wi-Fi not connected and not a single Wi-Fi event for 5 minutes (retries come every ≤ 30 s and
-//    each ends in an event) → restart.
+//    each ends in an event) → restart. The 5 minutes run from the event or from the hub's own
+//    «the link is lost», whichever is later.
 // The events not yet sent outlive a restart (zb.c keeps them in RTC memory), and the next boot
 // tells the core why the hub restarted itself (the report's `why`): on 2026-11-20 it did so 85
 // minutes into a morning without internet and nothing recorded which of the rules above it was.
@@ -144,8 +145,16 @@ static void watch_task(void *arg) {
         if (awaiting && !later(kick_started_at, heard)) awaiting = false;
         if (awaiting && now - kick_started_at > KICK_ANSWER_MS) watch_restart("no Wi-Fi events after a reconnect");
         wifi_state_t ws = net_wifi_state();
-        if ((ws == WIFI_CONNECTING || ws == WIFI_FAILED) && now - heard > WIFI_SILENT_MS)
-            watch_restart("Wi-Fi went silent");
+        // Counted from the later of the driver's last event and the moment the hub itself took the
+        // link for lost. From the last event alone (before 0.2.7) it restarted a hub with a steady
+        // link — hours without an event — 5 s after any forced reconnect whose disconnect brought
+        // no event at once: 4 of the 8 reconnects of 23–25.11.2026 ended that way.
+        // The stamps after the state and the clock after the stamps: an event that lands in between
+        // must look fresh, not 49 days old.
+        uint32_t lost = net_wifi_down_ms(), last_event = net_wifi_event_ms();
+        uint32_t clock = hub_ms();
+        uint32_t quiet = clock - last_event < clock - lost ? clock - last_event : clock - lost;
+        if ((ws == WIFI_CONNECTING || ws == WIFI_FAILED) && quiet > WIFI_SILENT_MS) watch_restart("Wi-Fi went silent");
 
         // The driver lost the router and said nothing (the hub would wait for the 3 minutes below).
         uint32_t had_router = later(router_at, net_wifi_up_ms()) ? router_at : net_wifi_up_ms();

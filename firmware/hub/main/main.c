@@ -4,8 +4,10 @@
 // Two modes, switched by a restart (hub_restart_into): setup (access point «Svitlo4U-XXXX» with
 // the setup page, no Zigbee) and normal (home Wi-Fi + Zigbee + reports).
 // BOOT button: a short press opens Zigbee pairing for 180 s, holding it 5 s restarts into setup.
-// LED: blue blinking = setup page, cyan blinking = pairing, purple = not provisioned or no plug,
-// yellow = no Wi-Fi or no answer from the server, green = light on, red = light off.
+// A start that ends with no plug — no Zigbee network in 3 minutes, or the search found none — goes
+// back to the setup page by itself (zb.c).
+// Light: the WS2812 behind the clear mark in the case's lid (mark_color below, README → Use).
+#include <stdio.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -47,16 +49,52 @@ const char *hub_reset_reason(void) {
 
 static led_strip_handle_t rgb;
 
-static void rgb_set(uint8_t r, uint8_t g, uint8_t b) {
+typedef struct {
+    uint8_t r, g, b;
+} color_t;
+
+static void rgb_set(color_t c) {
     if (!rgb) return;
-    led_strip_set_pixel(rgb, 0, r, g, b);
+    led_strip_set_pixel(rgb, 0, c.r, c.g, c.b);
     led_strip_refresh(rgb);
+}
+
+// The mark on the case's lid is svitlo4u's: a roof over a lit window, cut through and filled with
+// clear plastic, the WS2812 under it. Steady while all is well, blinking while someone is needed:
+// - the light is on: the window lit, svitlo4u's orange; the light is off: a dim blue (the hub is up
+//   on its UPS); not known yet (the start, the plug not heard): a dim warm white;
+// - being set up, warm white: slow blinking while the setup page is open, fast while the hub looks
+//   for the plug (the setup page says so);
+// - red blinking: the hub cannot do its job — no identity, no plug, the server refuses it, or no
+//   answer from the server for 2 minutes (Wi-Fi, the router, the internet).
+// The board's blue LED stays dark: in the case it sits under the button's spring and would only
+// tint the mark.
+static const color_t LIGHT_ON = {26, 9, 0};
+static const color_t LIGHT_OFF = {1, 4, 12};
+static const color_t UNSURE = {5, 4, 3};
+static const color_t SETUP = {14, 11, 7};
+static const color_t TROUBLE = {24, 0, 0};
+static const color_t DARK = {0, 0, 0};
+#define UNHEARD_MS 120000 // no answer from the server this long: something to fix
+
+static color_t mark_color(uint32_t now) {
+    plug_status_t p;
+    zb_status(&p);
+    if (net_portal_active()) return (now / 1000) % 2 ? DARK : SETUP;
+    if (p.pairing_open) return (now / 200) % 2 ? DARK : SETUP;
+    bool unheard = now - report_last_reply_ms() > UNHEARD_MS;
+    if (!config_provisioned() || !p.paired || report_server_state() == SERVER_REJECTED || unheard)
+        return (now / 500) % 2 ? DARK : TROUBLE;
+    if (p.mains == MAINS_ON) return LIGHT_ON;
+    if (p.mains == MAINS_OFF) return LIGHT_OFF;
+    return UNSURE;
 }
 
 static void ui_task(void *arg) {
     uint32_t pressed_at = 0;
     bool long_done = false;
-    for (uint32_t tick = 0;; tick++) {
+    color_t shown = UNSURE;
+    for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
         // Button: act on release (short) or after 5 s held (long).
         bool down = gpio_get_level(BOOT_BUTTON) == 0;
@@ -76,32 +114,23 @@ static void ui_task(void *arg) {
             pressed_at = 0;
         }
 
-        if (tick % 4) continue; // LED at 5 Hz
-        bool blink = (tick / 10) % 2;
-        plug_status_t p;
-        zb_status(&p);
-        if (net_portal_active())
-            rgb_set(0, 0, blink ? 28 : 2);
-        else if (p.pairing_open)
-            rgb_set(0, (tick / 4) % 2 ? 20 : 0, (tick / 4) % 2 ? 20 : 0);
-        else if (!config_provisioned() || !p.paired)
-            rgb_set(14, 0, 14);
-        else if (net_wifi_state() != WIFI_CONNECTED || report_server_state() == SERVER_FAILING ||
-                 report_server_state() == SERVER_REJECTED)
-            rgb_set(18, 12, 0);
-        else if (p.mains == MAINS_ON)
-            rgb_set(0, 18, 0);
-        else if (p.mains == MAINS_OFF)
-            rgb_set(24, 0, 0);
-        else
-            rgb_set(6, 6, 6);
-        gpio_set_level(STATUS_LED, report_server_state() == SERVER_OK && blink);
+        color_t c = mark_color(now);
+        if (memcmp(&c, &shown, sizeof c)) {
+            rgb_set(c);
+            shown = c;
+        }
     }
 }
 
 void hub_restart_into(bool setup, bool pair) {
     config_set_next_boot(setup, pair);
-    hub_note_restart(setup ? "setup page" : pair ? "pairing" : "back to work"); // unless said already
+    // Leaving a setup page a failed start opened: the next start tells the core what came before.
+    const char *before = watch_last_restart();
+    bool again = !setup && (!strcmp(before, HUB_WHY_NO_ZIGBEE) || !strcmp(before, HUB_WHY_NO_PLUG));
+    char note[48];
+    snprintf(note, sizeof(note), "%s%s%s", setup ? "setup page" : pair ? "pairing" : "back to work",
+             again ? " after: " : "", again ? before : "");
+    hub_note_restart(note); // unless said already
     ESP_LOGI(TAG, "restarting into the %s mode%s", setup ? "setup" : "normal", pair ? " with pairing" : "");
     vTaskDelay(pdMS_TO_TICKS(200));
     esp_restart();
@@ -116,19 +145,24 @@ void app_main(void) {
     ESP_ERROR_CHECK(err);
     config_load();
 
+    // The blue LED is dark for good (mark_color). The pin is let go rather than driven: dark however
+    // the board wires the LED (to the ground or to 3.3 V), and no pull-up for it to glow through.
     gpio_reset_pin(STATUS_LED);
-    gpio_set_direction(STATUS_LED, GPIO_MODE_OUTPUT);
+    gpio_set_direction(STATUS_LED, GPIO_MODE_DISABLE);
+    gpio_set_pull_mode(STATUS_LED, GPIO_FLOATING);
     gpio_set_direction(BOOT_BUTTON, GPIO_MODE_INPUT);
     gpio_set_pull_mode(BOOT_BUTTON, GPIO_PULLUP_ONLY);
     led_strip_config_t strip = {
         .strip_gpio_num = RGB_LED,
         .max_leds = 1,
         .led_model = LED_MODEL_WS2812,
-        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+        // Red first: the LED on these SuperMini boards takes red and green the other way round
+        // from a WS2812's GRB (with GRB the orange came out green, 2026-11-27).
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_RGB,
     };
     led_strip_rmt_config_t rmt = {.resolution_hz = 10 * 1000 * 1000};
     if (led_strip_new_rmt_device(&strip, &rmt, &rgb) != ESP_OK) rgb = NULL;
-    rgb_set(4, 4, 4);
+    rgb_set(UNSURE);
 
     // Setup mode when asked for, or when there is no home Wi-Fi to work with (hub_restart_into).
     bool setup = g_cfg.setup_mode || !g_cfg.ssid[0];

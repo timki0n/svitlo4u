@@ -1,0 +1,7 @@
+# On top of sdkconfig.defaults.secure for `-DHUB_SECURE=rehearsal`: the same protection played
+# through on a real hub WITHOUT burning anything — the fuses are kept in a flash partition, so a
+# full erase brings the board back as it was. For the bench only.
+CONFIG_EFUSE_VIRTUAL=y
+CONFIG_EFUSE_VIRTUAL_KEEP_IN_FLASH=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.rehearsal.csv"

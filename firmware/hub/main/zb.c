@@ -13,6 +13,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hub.h"
+#include "sdkconfig.h"
+#if CONFIG_HUB_DEBUG
+#include "hal/ieee802154_ll.h"
+#include "soc/ieee802154_reg.h"
+#endif
 
 static const char *TAG = "zb";
 
@@ -20,22 +25,32 @@ static const char *TAG = "zb";
 #define PLUG_EP 1
 #define READ_EVERY_MS 1000
 // Silence of the plug (it has no battery): 5 s → maybe the mains is gone; the alert delay → it is,
-// since the last answer. A shorter silence is taken as a gap of the radio link, not the mains
-// (they last up to ~15 s, a router renews its links every 15 s: two false «off» of 15 s at
-// -79 dBm, 2026-11-16). A blink of the power shorter than the delay looks the same — the TS011F
-// does not announce itself when it starts again — and is not counted as an outage on purpose.
-// A plug that does announce makes it a cut. The delay follows the plug's signal (its average):
-// gaps come with a weak link.
-// The last 2 s of the delay are a look of their own (0.2.6): the hub sends a plain report and reads
-// the plug more often. Three false «off» in a row (delays of 18, 22 and 15 s; the last at -36 dBm
-// beside the router, 2026-11-20) had the plug answering 0.2–0.9 s after the word was out.
+// since the last answer. A shorter silence is taken as a gap of the radio link, not the mains.
+// A blink of the power shorter than the delay looks the same — the TS011F does not announce itself
+// when it starts again — and is not counted as an outage on purpose. A plug that does announce
+// makes it a cut.
+// The delay is 55 s, always (0.2.7): one number, whatever the signal. It comes from the journal of
+// 22–26.11.2026, the hub beside its router — 166 silences, 10 real outages and 5 false «off» of
+// 22–52 s in one night, the hub's own Wi-Fi working all the while. The longest silence with the
+// mains on was 51.7 s; the delays before (15–24 s by the signal) let through every false «off»
+// there has been. A delay that followed the link (30 s when calm, 75 s for ten minutes after a
+// silence) held as well on that journal and told real outages sooner, but it is a rule to trust
+// where this is a number. The last 2 s of the delay are a look of their own (0.2.6): a plain
+// report and reads every 0.4 s.
 #define SUSPECT_MS 5000
-#define CONFIRM_MAX_MS 22000
+#define CONFIRM_MS 53000 // with the last look: 55 s
 #define RECHECK_MS 2000
 #define RECHECK_READ_MS 400
+#define RADIO_HEAD_MS 30000 // of a silence: the radio's counters over it go to the journal
+// The start's own check (poll_task): the network up by then, or the hub goes back to the setup page.
+#define ZB_START_MAX_MS (3 * 60 * 1000)
 #define JOURNAL_MS 3000          // a silence this long goes to the core's journal
 #define ANNOUNCE_GRACE_MS 3000   // the plug's announce may come just after its first answer
-#define UNKNOWN_TO_OFF_MS 10000  // after a boot: never answered this long → off (since unknown)
+// After a start: the plug never answered this long → off (since unknown). The alert delay, and like
+// it of the plug's own silence (Wi-Fi's hold taken off): 10 s was shorter than a plug finding its
+// restarted coordinator again — 2026-11-27 the first answer came 10.5 s after Wi-Fi let go of the
+// radio, a false «off» the core would have told every subscriber of.
+#define UNKNOWN_TO_OFF_MS (CONFIRM_MS + RECHECK_MS)
 #define SCALE_EVERY_MS (10 * 60 * 1000)
 #define PAIRING_S 180
 
@@ -74,6 +89,12 @@ static int8_t rssi;
 static bool has_rssi;
 static uint16_t v_mult = 1, v_div = 1;
 static volatile uint32_t sent_ok, sent_failed; // radio-level results of the reads to the plug
+// The failed ones by the stack's status: no acknowledgement, the channel busy, anything else.
+#define ST_NO_ACK 0xe9
+#define ST_CHANNEL_BUSY 0xe1
+static volatile uint32_t st_noack, st_busy, st_other;
+static volatile uint8_t st_last;
+static volatile uint8_t zb_channel;
 // A silence being judged, and the last one that ended without the plug rebooting.
 static bool suspect;
 static volatile bool recheck; // the delay is out: the last look before «off»
@@ -83,14 +104,6 @@ static uint32_t gap_end_ms, gap_start_ms;
 static volatile uint32_t link_gaps, longest_gap_ms;
 static float rssi_avg; // the plug's signal, averaged over about a minute of answers
 static bool has_rssi_avg;
-
-/** How long the plug must be silent before the last look: shorter when it is heard well. */
-static uint32_t confirm_ms(void) {
-    if (!has_rssi_avg) return CONFIRM_MAX_MS;
-    if (rssi_avg >= -70) return 15000; // 10 s at ≥ -60 dBm was too eager (2026-11-17)
-    if (rssi_avg >= -78) return 18000;
-    return CONFIRM_MAX_MS;
-}
 
 // ---------------------------------------------------------------------------------------------
 // Events waiting for the core. They live in memory that a restart keeps (a power cut does not):
@@ -216,8 +229,54 @@ static silence_t journal[HUB_MAX_SILENCES];
 static int journal_n;
 // As of the plug's last answer: what a silence that starts now is measured from.
 static struct {
-    uint32_t ok, failed, starts, conns, drops, report_at;
+    uint32_t ok, failed, starts, conns, drops, report_at, st_noack, st_busy, st_other;
 } at_answer;
+
+#if CONFIG_HUB_DEBUG
+// The debug build only (it reads the radio's registers directly, which the production build must
+// not depend on). The radio's own account: hardware counters of the 802.15.4 part, which nobody
+// else reads (the driver takes them only with CONFIG_IEEE802154_DEBUG, and like it the hub leaves
+// out the count of sends cut by Wi-Fi: unreliable, its note says). Taken and cleared ten times a
+// second; `head` is the first half-minute of the silence going on — there a dead plug and a deaf
+// radio must differ.
+static radio_counts_t radio_total, radio_head;
+
+#define TAKE(get, bit) ({                    \
+    uint32_t v_ = (get)() & 0xffff;          \
+    if (v_) ieee802154_ll_clear_debug_cnt(bit); \
+    v_;                                      \
+})
+
+static void radio_poll(uint32_t now) {
+    radio_counts_t d = {
+        .noack = TAKE(ieee802154_ll_get_rx_ack_timeout_cnt, IEEE802154_RX_ACK_TIMEOUT_CNT_CLEAR),
+        .ack_coex = TAKE(ieee802154_ll_get_rx_ack_abort_coex_cnt, IEEE802154_RX_ACK_ABORT_COEX_CNT_CLEAR),
+        .rx_coex = TAKE(ieee802154_ll_get_rx_abort_coex_cnt, IEEE802154_RX_ABORT_COEX_CNT_CLEAR) +
+                   TAKE(ieee802154_ll_get_tx_ack_abort_coex_cnt, IEEE802154_TX_ACK_ABORT_COEX_CNT_CLEAR),
+        .busy = TAKE(ieee802154_ll_get_cca_busy_cnt, IEEE802154_CCA_BUSY_CNT_CLEAR) +
+                TAKE(ieee802154_ll_get_cca_fail_cnt, IEEE802154_CCA_FAIL_CNT_CLEAR),
+        .crc = TAKE(ieee802154_ll_get_crc_error_cnt, IEEE802154_CRC_ERROR_CNT_CLEAR),
+    };
+    bool head = answered && now - last_answer_ms <= RADIO_HEAD_MS;
+    portENTER_CRITICAL(&lock);
+    radio_counts_t *into[] = {&radio_total, head ? &radio_head : NULL};
+    for (int i = 0; i < 2; i++) {
+        if (!into[i]) continue;
+        into[i]->noack += d.noack;
+        into[i]->ack_coex += d.ack_coex;
+        into[i]->rx_coex += d.rx_coex;
+        into[i]->busy += d.busy;
+        into[i]->crc += d.crc;
+    }
+    portEXIT_CRITICAL(&lock);
+}
+
+void zb_radio(radio_counts_t *out) {
+    portENTER_CRITICAL(&lock);
+    *out = radio_total;
+    portEXIT_CRITICAL(&lock);
+}
+#endif
 
 static void journal_push(const silence_t *s) {
     portENTER_CRITICAL(&lock);
@@ -251,7 +310,24 @@ static uint32_t capped(uint32_t v, uint32_t max) { return v < max ? v : max; }
 /** The plug spoke after `quiet` ms: into the journal, with what happened meanwhile. */
 static void journal_silence(uint32_t from, uint32_t quiet, heard_t how, int8_t signal, bool off, bool saved) {
     uint32_t starts = report_starts();
+    uint32_t other = st_other - at_answer.st_other;
+#if CONFIG_HUB_DEBUG
+    portENTER_CRITICAL(&lock);
+    radio_counts_t r = radio_head;
+    portEXIT_CRITICAL(&lock);
+#endif
     silence_t s = {
+#if CONFIG_HUB_DEBUG
+        .noack = capped(r.noack, UINT16_MAX),
+        .ack_coex = capped(r.ack_coex, UINT16_MAX),
+        .rx_coex = capped(r.rx_coex, UINT16_MAX),
+        .busy = capped(r.busy, UINT16_MAX),
+        .crc = capped(r.crc, UINT16_MAX),
+#endif
+        .st_noack = capped(st_noack - at_answer.st_noack, UINT8_MAX),
+        .st_busy = capped(st_busy - at_answer.st_busy, UINT8_MAX),
+        .st_other = capped(other, UINT8_MAX),
+        .st_last = other ? st_last : 0,
         .up = from / 1000.0,
         .len_ms = quiet,
         .ok = capped(sent_ok - at_answer.ok, UINT16_MAX),
@@ -333,6 +409,14 @@ static void plug_alive(int8_t signal, heard_t how) {
     uint32_t quiet = now - last_answer_ms;
     if (answered && quiet >= JOURNAL_MS)
         journal_silence(last_answer_ms, quiet, how, signal, cut || mains == MAINS_OFF, looked && !cut);
+#if CONFIG_HUB_DEBUG
+    portENTER_CRITICAL(&lock);
+    radio_head = (radio_counts_t){0};
+    portEXIT_CRITICAL(&lock);
+#endif
+    at_answer.st_noack = st_noack;
+    at_answer.st_busy = st_busy;
+    at_answer.st_other = st_other;
     at_answer.ok = sent_ok;
     at_answer.failed = sent_failed;
     at_answer.starts = report_starts();
@@ -404,10 +488,11 @@ void zb_status(plug_status_t *out) {
     out->network_up = network_up;
     out->link_gaps = link_gaps;
     out->longest_gap_ms = longest_gap_ms;
-    out->confirm_ms = confirm_ms() + RECHECK_MS;
+    uint32_t now = hub_ms();
+    out->confirm_ms = CONFIRM_MS + RECHECK_MS;
+    out->channel = zb_channel;
     out->has_rssi_avg = has_rssi_avg;
     out->rssi_avg = rssi_avg;
-    uint32_t now = hub_ms();
     out->pairing_open = pairing_open && now < pairing_until_ms;
     out->pairing_left_s = out->pairing_open ? (pairing_until_ms - now) / 1000 : 0;
 }
@@ -416,14 +501,30 @@ void zb_open_pairing(void) { pairing_requested = true; }
 
 void zb_hold(uint32_t ms) { hold_until_ms = hub_ms() + ms; }
 
+bool zb_network_up(void) { return network_up; }
+
 void zb_diag(char *out, size_t size) {
-    uint32_t last = last_answer_ms;
+    uint32_t last = last_answer_ms, now = hub_ms();
     size_t len = snprintf(out, size,
-                          "reads sent ok %lu, failed %lu, last answer %lu ms ago, answers during a read %lu, "
-                          "silences to tell the core %d; neighbors:",
-                          (unsigned long)sent_ok, (unsigned long)sent_failed,
-                          (unsigned long)(answered ? hub_ms() - last : 0), (unsigned long)answers_during_read,
-                          journal_n);
+                          "reads sent ok %lu, failed %lu (no ack %lu, channel busy %lu, other %lu, last 0x%02x), "
+                          "last answer %lu ms ago, answers during a read %lu, silences to tell the core %d; "
+                          "channel %u;",
+                          (unsigned long)sent_ok, (unsigned long)sent_failed, (unsigned long)st_noack,
+                          (unsigned long)st_busy, (unsigned long)st_other, st_last,
+                          (unsigned long)(answered ? now - last : 0), (unsigned long)answers_during_read, journal_n,
+                          zb_channel);
+#if CONFIG_HUB_DEBUG
+    radio_counts_t r;
+    zb_radio(&r);
+    if (len < size)
+        len += snprintf(out + len, size - len,
+                        " radio: no ack %lu, ack wait cut by Wi-Fi %lu, reception cut by Wi-Fi %lu, channel busy "
+                        "%lu, damaged frames %lu;",
+                        (unsigned long)r.noack, (unsigned long)r.ack_coex, (unsigned long)r.rx_coex,
+                        (unsigned long)r.busy, (unsigned long)r.crc);
+#endif
+    if (len < size) len += snprintf(out + len, size - len, " neighbors:");
+    if (len >= size) return;
     if (!network_up) return;
     esp_zigbee_lock_acquire(portMAX_DELAY);
     ezb_nwk_info_iterator_t it = EZB_NWK_INFO_ITERATOR_INIT;
@@ -499,10 +600,19 @@ static void zcl_action(ezb_zcl_core_action_callback_id_t id, void *message) {
 }
 
 static void read_sent(ezb_zcl_cmd_cnf_t *cnf, void *ctx) {
-    if (cnf->status == 0)
+    if (cnf->status == 0) {
         sent_ok++;
-    else
-        sent_failed++;
+        return;
+    }
+    sent_failed++;
+    if (cnf->status == ST_NO_ACK) {
+        st_noack++;
+    } else if (cnf->status == ST_CHANNEL_BUSY) {
+        st_busy++;
+    } else {
+        st_other++;
+        st_last = cnf->status;
+    }
 }
 
 static void read_attrs(uint16_t cluster, uint16_t *attrs, uint8_t n) {
@@ -532,6 +642,31 @@ static void open_pairing(void) {
     ezb_bdb_open_network(PAIRING_S);
 }
 
+// The search for a plug the start itself opened (a new hub, or «Під'єднати розетку» on the setup
+// page): when it ends with no plug, the hub goes back to the page (poll_task).
+static volatile bool start_search;
+
+/** The network is up: a hub with no plug, or one sent to find a new one, looks for it now. */
+static void network_ready(void) {
+    network_up = true;
+    zb_channel = ezb_nwk_get_current_channel();
+    if (!g_cfg.plug_paired || g_cfg.pair_on_boot) {
+        open_pairing();
+        start_search = !g_cfg.plug_paired;
+    }
+}
+
+/** A start that ends with no plug: back to the setup page, where the person begins with Wi-Fi. */
+static void back_to_setup(const char *why) {
+    ESP_LOGW(TAG, "%s: back to the setup page", why);
+    hub_note_restart(why);
+    hub_restart_into(true, false);
+}
+
+#if CONFIG_HUB_DEBUG
+void zb_test_setup_again(void) { back_to_setup(HUB_WHY_NO_PLUG); }
+#endif
+
 static bool zb_signal(const ezb_app_signal_t *sig) {
     ezb_app_signal_type_t type = ezb_app_signal_get_type(sig);
     switch (type) {
@@ -548,10 +683,9 @@ static bool zb_signal(const ezb_app_signal_t *sig) {
         } else if (ezb_bdb_is_factory_new()) {
             ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_FORMATION);
         } else {
-            network_up = true;
             ESP_LOGI(TAG, "network restored: PAN 0x%04x, channel %d", ezb_nwk_get_panid(),
                      ezb_nwk_get_current_channel());
-            if (!g_cfg.plug_paired || g_cfg.pair_on_boot) open_pairing();
+            network_ready();
         }
     } break;
     case EZB_BDB_SIGNAL_FORMATION: {
@@ -559,8 +693,7 @@ static bool zb_signal(const ezb_app_signal_t *sig) {
         if (status == EZB_BDB_STATUS_SUCCESS) {
             ESP_LOGI(TAG, "network formed: PAN 0x%04x, channel %d", ezb_nwk_get_panid(),
                      ezb_nwk_get_current_channel());
-            network_up = true;
-            if (!g_cfg.plug_paired || g_cfg.pair_on_boot) open_pairing();
+            network_ready();
         } else {
             ESP_LOGW(TAG, "network formation failed (0x%02x), retrying", status);
             retry_mode = EZB_BDB_MODE_NETWORK_FORMATION;
@@ -676,7 +809,18 @@ static void poll_task(void *arg) {
             ezb_bdb_start_top_level_commissioning(mode);
             esp_zigbee_lock_release();
         }
+        // The start's own check. A network that never came up (a stuck scan, a stack that went
+        // quiet), or a search for a plug that ended with none: back to the setup page, where the
+        // person begins again with Wi-Fi (it stays saved), rather than a hub that can never hear a
+        // plug. A page nobody opens returns the hub to work by itself after 15 minutes (net.c).
+        if (!network_up && now > ZB_START_MAX_MS) back_to_setup(HUB_WHY_NO_ZIGBEE);
+        if (start_search && !g_cfg.plug_paired && !(pairing_open && (int32_t)(pairing_until_ms - now) > 0) &&
+            (int32_t)(now - pairing_wanted_until) > 2000)
+            back_to_setup(HUB_WHY_NO_PLUG);
         if (!network_up) continue;
+#if CONFIG_HUB_DEBUG
+        radio_poll(now);
+#endif
         if (pairing_requested) {
             pairing_requested = false;
             esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -719,7 +863,7 @@ static void poll_task(void *arg) {
                 gap_from_ms = last;
                 ESP_LOGI(TAG, "the plug is silent %lu ms: waiting before calling it off", (unsigned long)silent);
             }
-            uint32_t delay = confirm_ms();
+            uint32_t delay = CONFIRM_MS;
             if (suspect && !recheck && silent >= delay) {
                 // The delay is out. The last look before the word goes out: a plain report (what an
                 // alert would do to the radio anyway) and reads more often, for RECHECK_MS of this
@@ -734,7 +878,8 @@ static void poll_task(void *arg) {
                 recheck = false;
                 set_mains(MAINS_OFF, last / 1000.0, true);
             }
-        } else if (mains == MAINS_UNKNOWN && !answered && now - verdict_at >= UNKNOWN_TO_OFF_MS) {
+        } else if (mains == MAINS_UNKNOWN && !answered && now - verdict_at >= excused &&
+                   now - verdict_at - excused >= UNKNOWN_TO_OFF_MS) {
             set_mains(MAINS_OFF, -1, false); // when it went is unknown: no event
         }
     }

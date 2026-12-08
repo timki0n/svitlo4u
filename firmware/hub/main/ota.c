@@ -25,7 +25,6 @@ static const char *TAG = "ota";
 
 #define CONFIRM_WITHIN_MS (10 * 60 * 1000)
 #define RETRY_AFTER_MS (10 * 60 * 1000)
-#define PROJECT "svitlo4u_hub"
 
 static volatile ota_state_t state = OTA_IDLE;
 static char target[32];   // version being downloaded / ready / failed
@@ -188,7 +187,7 @@ static void ota_task(void *arg) {
         goto done;
     }
     esp_app_desc_t d;
-    if (esp_ota_get_partition_description(part, &d) != ESP_OK || strcmp(d.project_name, PROJECT) != 0 ||
+    if (esp_ota_get_partition_description(part, &d) != ESP_OK || strcmp(d.project_name, esp_app_get_description()->project_name) != 0 ||
         strcmp(d.version, target) != 0) {
         fail("version");
         goto done;

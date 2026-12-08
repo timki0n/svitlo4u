@@ -25,6 +25,15 @@ firmware/**/secrets.h
 
 # ESP-IDF build output of the hub firmware (the lock file of its components is kept)
 firmware/hub/build/
+firmware/hub/build-*/
 firmware/hub/sdkconfig
 firmware/hub/sdkconfig.old
+firmware/hub/sdkconfig.debug
+firmware/hub/sdkconfig.debug.old
+firmware/hub/sdkconfig.on
+firmware/hub/sdkconfig.on.old
+firmware/hub/sdkconfig.rehearsal
+firmware/hub/sdkconfig.rehearsal.old
+# Secure Boot signing keys never go into the repository
+*.pem
 firmware/hub/managed_components/

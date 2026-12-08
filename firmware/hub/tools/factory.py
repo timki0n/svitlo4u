@@ -10,6 +10,9 @@ The secret only passes from the server's answer to the hub's console: it is neve
     python firmware/hub/tools/factory.py --port COM6 --ssh svitlo --hub hub-fa2a4c   # reprint, no new hub
 
 Needs pyserial (the ESP-IDF Python environment has it). Flash the firmware first (README → Flash).
+The production build takes an identity only once: a hub that already has one must be erased and
+flashed again before this script (it would refuse, and the hub made on the server would be left
+without a device).
 """
 
 import argparse
@@ -98,7 +101,7 @@ def main() -> None:
     out = args.out or f"{hub['id']}.html"
     with open(out, "w", encoding="utf-8") as f:
         f.write(STICKER.format(id=html.escape(hub["id"]), link=json.dumps(hub["link"])))
-    print(f"sticker: {out} (open it and print, 60×40 mm)")
+    print(f"sticker: {out} (open it and print, 60 x 40 mm)")
 
 
 if __name__ == "__main__":

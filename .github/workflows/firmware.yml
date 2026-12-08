@@ -1,8 +1,12 @@
 name: Firmware
 
-# Builds the hub firmware; on main, a version not released yet (firmware/hub/version.txt) becomes the
-# GitHub release hub-v<version> with svitlo4u_hub.bin. The core mirrors such releases into R2 and
-# offers them to the hubs (docs/hub-protocol.md → Updates).
+# Builds the hub firmware, both builds of it: the production one (svitlo4u_hub.bin) and the debug
+# one for the hub kept at the bench (svitlo4u_hub_debug.bin). On main, a version not released yet
+# (firmware/hub/version.txt) becomes the GitHub release hub-v<version> with both. The core mirrors
+# such releases into R2 and offers each hub the build it runs (docs/hub-protocol.md → Updates).
+# firmware/hub/channel.txt says who gets it: `stable` — every hub; `test` — a pre-release, only the
+# hubs the admin put on test releases (/firmware). Back to `stable` with the same version: the
+# release is made stable, and every hub takes it.
 on:
   push:
     branches: [main]
@@ -26,6 +30,7 @@ jobs:
     container: espressif/idf:v5.5.6
     outputs:
       version: ${{ steps.build.outputs.version }}
+      channel: ${{ steps.build.outputs.channel }}
     steps:
       - uses: actions/checkout@v7
       - name: Build
@@ -35,15 +40,23 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           idf.py build
+          idf.py -B build-debug -DHUB_BUILD=debug build
           version="$(tr -d '[:space:]' < version.txt)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version.txt: $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          sha256sum build/svitlo4u_hub.bin
+          channel="$(tr -d '[:space:]' < channel.txt)"
+          [[ "$channel" == stable || "$channel" == test ]] || { echo "bad channel.txt: $channel"; exit 1; }
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          # The debug build must say so in its reports, and the production one must not.
+          grep -aq 'build":"debug' build-debug/svitlo4u_hub_debug.bin
+          if grep -aq 'build":"debug' build/svitlo4u_hub.bin; then echo "the production image is a debug one"; exit 1; fi
+          sha256sum build/svitlo4u_hub.bin build-debug/svitlo4u_hub_debug.bin
       - uses: actions/upload-artifact@v7
         with:
           name: hub-firmware
           path: |
             firmware/hub/build/svitlo4u_hub.bin
+            firmware/hub/build-debug/svitlo4u_hub_debug.bin
             firmware/hub/build/bootloader/bootloader.bin
             firmware/hub/build/partition_table/partition-table.bin
             firmware/hub/build/ota_data_initial.bin
@@ -62,20 +75,39 @@ jobs:
         with:
           name: hub-firmware
           path: out
-      - name: Publish hub-v${{ needs.hub.outputs.version }}
+      - name: Publish hub-v${{ needs.hub.outputs.version }} (${{ needs.hub.outputs.channel }})
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.hub.outputs.version }}
+          CHANNEL: ${{ needs.hub.outputs.channel }}
         run: |
           tag="hub-v$VERSION"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "::notice::$tag is already released — bump firmware/hub/version.txt to publish a new one"
+            test_release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
+            if [[ "$CHANNEL" == stable && "$test_release" == true ]]; then
+              # The test hubs had it; now every hub does (the core sees it within 30 minutes).
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease=false
+              echo "::notice::$tag is stable now: every hub takes it"
+            else
+              echo "::notice::$tag is already released — bump firmware/hub/version.txt to publish a new one"
+            fi
             exit 0
           fi
-          # the artifact keeps the paths below firmware/hub/build
+          # the artifact keeps the paths below firmware/hub
           cd out
+          mv build-debug/svitlo4u_hub_debug.bin build/
+          cd build
           sha256sum svitlo4u_hub.bin > svitlo4u_hub.bin.sha256
+          sha256sum svitlo4u_hub_debug.bin > svitlo4u_hub_debug.bin.sha256
+          test_flag=()
+          title="Hub firmware $VERSION"
+          if [[ "$CHANNEL" == test ]]; then
+            test_flag=(--prerelease)
+            title="Hub firmware $VERSION (test)"
+          fi
           gh release create "$tag" svitlo4u_hub.bin svitlo4u_hub.bin.sha256 \
+            svitlo4u_hub_debug.bin svitlo4u_hub_debug.bin.sha256 \
+            "${test_flag[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Hub firmware $VERSION" \
-            --notes "Hub firmware $VERSION (ESP32-C6), built from $GITHUB_SHA. Hubs take it over the air; for a first flash see firmware/hub/README.md."
+            --title "$title" \
+            --notes "Hub firmware $VERSION (ESP32-C6), built from $GITHUB_SHA: svitlo4u_hub.bin is the production build, svitlo4u_hub_debug.bin the debug one for a hub at the bench. Hubs take their own build over the air; a pre-release goes only to the hubs on test releases. For a first flash see firmware/hub/README.md."

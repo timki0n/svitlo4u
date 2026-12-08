@@ -53,6 +53,11 @@ label{display:block;font-size:13px;color:var(--muted);margin:18px 0 8px}
 <main>
   <header><svg class="mark" viewBox="20 22 80 74" aria-hidden="true"><path d="M25 57 L60 28 L95 57" fill="none" stroke="#f2efea" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/><rect x="43" y="58" width="34" height="34" rx="8" fill="#ff9a3d" style="filter: drop-shadow(0 0 5px rgba(255, 122, 26, 0.55))"/></svg><div><h1>Світло4U · Хаб</h1><p id="dev">налаштування</p></div></header>
 
+  <section class="card" id="again" hidden>
+    <h2 class="bad" id="againTitle">Спробуймо ще раз</h2>
+    <p class="hint" id="againText"></p>
+  </section>
+
   <section class="card">
     <div class="head"><h2>1. Домашній Wi-Fi</h2><button type="button" class="pill" id="rescan">↻ Оновити</button></div>
     <span class="state" id="wifiState">…</span>
@@ -77,9 +82,9 @@ label{display:block;font-size:13px;color:var(--muted);margin:18px 0 8px}
     <section class="card">
       <p>1. Розумна розетка — в звичайній розетці, не на ДБЖ.</p>
       <p class="hint">2. Затисніть кнопку на розетці на 5 секунд, поки її індикатор не почне часто блимати.</p>
-      <p class="hint">3. Коли індикатор хаба засвітиться <b style="color:#6fd36f">зеленим</b>, усе готово.</p>
+      <p class="hint">3. Коли хаб засвітиться <b style="color:#ff9a3d">помаранчевим</b>, усе готово.</p>
     </section>
-    <p class="hint">Хаб шукає розетку 3 хвилини. Не вийшло — затисніть кнопку BOOT на хабі на 5 секунд, і ця сторінка відкриється знову.</p>
+    <p class="hint">Хаб шукає розетку до 3 хвилин і тим часом часто блимає білим. Не знайде — мережа Svitlo4U з цією сторінкою з'явиться знову, і можна буде спробувати ще раз.</p>
   </div>
   <p class="hint">Телефон сам повернеться до домашньої мережі. Сторінку можна закрити.</p>
 </main>
@@ -112,6 +117,17 @@ const api = (path, body) =>
   fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {}).then((r) => r.json());
 const reasons = {15: "схоже, невірний пароль", 201: "мережу не знайдено", 202: "схоже, невірний пароль", 204: "схоже, невірний пароль"};
 const PLUG_HINT = "Розумна розетка Zigbee з вимірюванням напруги, увімкнена в звичайну розетку — не в ту, що на ДБЖ.";
+// The hub came back to this page by itself: its last start ended with no plug (main/hub.h HUB_WHY_*).
+const AGAIN = {
+  "no plug found": [
+    "Розетку не знайдено",
+    "За 3 хвилини розетка не під'єдналася. Почніть спочатку: перевірте Wi-Fi і натисніть «Під'єднати розетку», а тоді затисніть кнопку на розетці на 5 секунд, поки її індикатор не почне часто блимати.",
+  ],
+  "Zigbee did not start": [
+    "Хаб не зміг шукати розетку",
+    "Його зв'язок із розетками не ввімкнувся. Почніть спочатку: перевірте Wi-Fi і натисніть «Під'єднати розетку». Якщо повториться — зверніться до нас.",
+  ],
+};
 let target = null; // the network the sheet connects to
 let waiting = false; // sent, waiting for the hub to connect
 
@@ -186,6 +202,9 @@ function scan() {
 
 function render(s) {
   $("dev").textContent = `${s.dev} · v${s.fw}`;
+  const again = AGAIN[s.why];
+  $("again").hidden = !again;
+  if (again) [$("againTitle").textContent, $("againText").textContent] = again;
   const w = s.wifi;
   const wifi = {
     none: ["Оберіть свою мережу", ""],

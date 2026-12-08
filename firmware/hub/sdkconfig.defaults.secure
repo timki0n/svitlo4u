@@ -1,0 +1,28 @@
+# On top of sdkconfig.defaults for `-DHUB_SECURE=on` (README → Protection): the production build
+# for a chip whose fuses are burnt for it. Never flash it onto a hub that is to stay open.
+
+# Secure Boot V2: the chip runs only a bootloader and an app signed with the project's key.
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_SIGNED_APPS_ECDSA_V2_SCHEME=y
+CONFIG_SECURE_BOOT_ECDSA_KEY_LEN_256_BITS=y
+# The images are signed after the build (espsecure.py sign_data): the key never sits by the sources.
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+# The chip checks those signatures with its ECC block, and the check fails while that block's memory
+# is switched off. mbedTLS switches it off after every use of the hardware (any TLS connection), and
+# neither a restart nor the ROM switches it back on: such a hub would not start again after an update
+# or a watchdog restart until its power was cut (found in the rehearsal, 2026-11-27). So the locked
+# builds do their TLS arithmetic in software and never touch the block.
+CONFIG_MBEDTLS_HARDWARE_ECC=n
+
+# Flash encryption: the hub's identity, the home's Wi-Fi password and the firmware cannot be read
+# out of the chip; the settings (NVS) are encrypted with keys kept in an encrypted partition.
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y
+
+# A bootloader that checks signatures and encrypts is bigger: the partition table moves up. The
+# app slots stay where they are, so both kinds of hub take the same update.
+CONFIG_PARTITION_TABLE_OFFSET=0xF000
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.secure.csv"

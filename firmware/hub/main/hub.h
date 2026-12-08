@@ -5,7 +5,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sdkconfig.h"
+
 #define HUB_DEFAULT_SERVER "https://svitlo4u.info/iot/hub"
+
+// Which build this is (firmware/hub/README.md → Builds), from the build's own settings: the reports
+// say it, and the core offers the hub only images of the same build — another may not even start.
+#if CONFIG_HUB_DEBUG
+#define HUB_BUILD "debug"
+#elif CONFIG_EFUSE_VIRTUAL
+#define HUB_BUILD "rehearsal"
+#elif CONFIG_SECURE_BOOT
+#define HUB_BUILD "secure"
+#else
+#define HUB_BUILD "prod"
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // Time
@@ -51,6 +65,14 @@ void config_set_next_boot(bool setup, bool pair);
  */
 void hub_restart_into(bool setup, bool pair);
 
+/**
+ * Why a start sent the hub back to the setup page (zb.c): no Zigbee network 3 minutes after the
+ * start, or the start's search for a plug ended with none. The person begins again with Wi-Fi; the
+ * page says why, and the next start tells the core («pairing after: no plug found»).
+ */
+#define HUB_WHY_NO_ZIGBEE "Zigbee did not start"
+#define HUB_WHY_NO_PLUG "no plug found"
+
 // ---------------------------------------------------------------------------------------------
 // Zigbee: the plug and the mains verdict (zb.c)
 
@@ -68,13 +90,29 @@ typedef struct {
     uint32_t link_gaps;      // silences of the plug shorter than the alert delay: the radio link
     uint32_t longest_gap_ms;
     uint32_t confirm_ms;     // the alert delay: this long a silence is an outage
+    uint8_t channel;         // the Zigbee network's channel (11–26); 0 until the network is up
     bool has_rssi_avg;
     float rssi_avg;          // the plug's signal, averaged
     bool pairing_open;
     uint16_t pairing_left_s;
 } plug_status_t;
 
+/**
+ * The 802.15.4 radio's own account (hardware counters): sends no acknowledgement came to; waits
+ * for one that Wi-Fi cut short by taking the radio; receptions it cut short; sends put off because
+ * the channel was busy; frames that came damaged.
+ */
+typedef struct {
+    uint32_t noack, ack_coex, rx_coex, busy, crc;
+} radio_counts_t;
+/** Since the boot (the report's `radio`). */
+void zb_radio(radio_counts_t *out);
+
 void zb_start(void);
+/** The Zigbee network is up (formed on the first start, restored after that). */
+bool zb_network_up(void);
+/** Debug console: as if the start's search for a plug had ended with none (back to the page). */
+void zb_test_setup_again(void);
 void zb_status(plug_status_t *out);
 /** Open the network for a new plug (the next device that joins becomes the plug). */
 void zb_open_pairing(void);
@@ -122,6 +160,11 @@ typedef struct {
     bool off;                    // it was told as an outage
     bool saved;                  // it outlasted the alert delay; the plug answered in the last look
     int8_t rssi;                 // of the message that ended it (0 for an announce)
+    // The radio's counters over its first half-minute (radio_counts_t, each capped).
+    uint16_t noack, ack_coex, rx_coex, busy, crc;
+    // Its failed reads by what the stack said: no acknowledgement (0xe9), the channel busy (0xe1),
+    // anything else — and the last such status.
+    uint8_t st_noack, st_busy, st_other, st_last;
 } silence_t;
 
 #define HUB_MAX_SILENCES 8
@@ -145,6 +188,8 @@ void net_wifi_set(const char *ssid, const char *pass);
 /** hub_ms() of the last Wi-Fi or IP event the hub handled, and of the last address it got. */
 uint32_t net_wifi_event_ms(void);
 uint32_t net_wifi_up_ms(void);
+/** hub_ms() when the hub last took a working Wi-Fi for lost (0: never since the boot). */
+uint32_t net_wifi_down_ms(void);
 /** Reconnect from scratch, even if the hub missed the drop (the watchdog). Blocks for up to 3 s. */
 void net_wifi_kick(void);
 /** Console test: drop Wi-Fi and lose the event about it, as on 2026-11-17. */
