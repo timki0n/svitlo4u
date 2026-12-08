@@ -126,6 +126,32 @@ export function Icon({
   );
 }
 
+/** A checkbox with its words: the whole line toggles it. */
+export function Check({
+  checked,
+  onChange,
+  describedBy,
+  children,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  /** The id of the note that says more about it. */
+  describedBy?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="check">
+      <input
+        type="checkbox"
+        checked={checked}
+        aria-describedby={describedBy}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>{children}</span>
+    </label>
+  );
+}
+
 /** The mark of Світло4U: a roof and a lit window (docs/brand). */
 export function Mark({ size = 28 }: { size?: number }) {
   return (

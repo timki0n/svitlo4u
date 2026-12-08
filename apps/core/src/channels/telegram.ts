@@ -29,7 +29,7 @@ import {
 import type { OutboxItem, Store } from "@svitlo/storage";
 import type { FastifyInstance } from "fastify";
 import { Bot, type Context, GrammyError, HttpError, InputFile, type Transformer } from "grammy";
-import type { InlineKeyboardButton, Update, UserFromGetMe } from "grammy/types";
+import type { ChatMember, InlineKeyboardButton, Update, UserFromGetMe } from "grammy/types";
 import type { AddressItem, YasnoAddresses } from "../adapters/yasno-addresses.ts";
 import type { Clock, Timer } from "../runtime/clock.ts";
 import type { ScheduleImages } from "../services/images.ts";
@@ -59,8 +59,6 @@ import {
   claimNameText,
   claimStreetText,
   escapeHtml,
-  FEED_USAGE_TEXT,
-  feedText,
   followText,
   latencyFooter,
   OWNER_NOTES,
@@ -71,6 +69,7 @@ import {
   PICK_SEARCH_BUTTON,
   pickText,
   SUB_ADMINS_ONLY_TEXT,
+  SUB_PRIVATE_ONLY_TEXT,
   shadowHeader,
   startText,
   statusText,
@@ -140,8 +139,6 @@ export type TelegramDeps = {
   paceMs?: number;
   /** Schedule pictures (/testscreenshot); null: not configured. */
   images?: ScheduleImages | null;
-  /** How long the /feed notice stays in the topic. */
-  noticeMs?: number;
   /** Hub owners (claims by the sticker's QR, their buildings); null: no hubs. */
   ownership?: () => HubOwnership | null;
   /** YASNO's address search: a claimed hub's building gets its queue by the address. */
@@ -157,6 +154,8 @@ const COMMANDS = [
   { command: "sub", description: "Підписка на сповіщення" },
   { command: "start", description: "Обрати будинок" },
 ];
+/** A group's menu: /sub and the choice of a building are a person's own, in a private chat. */
+const GROUP_COMMANDS = COMMANDS.filter((c) => c.command !== "sub" && c.command !== "start");
 
 /** Callback data of a button of the /start picker: `pick:<building>`. */
 const PICK = "pick:";
@@ -229,9 +228,6 @@ const INIT_RETRY_MS = 30_000;
  */
 export const SEND_HOLD_MAX_MS = 2 * 60_000;
 const ADMIN_CACHE_MS = 10 * 60_000;
-const NOTICE_MS = 10_000;
-/** On stop, pending notice deletions get this long before the process goes. */
-const CLEANUP_ON_STOP_MS = 2_000;
 
 export function webhookSecret(token: string): string {
   return createHash("sha256").update(`svitlo4u-telegram-webhook:${token}`).digest("hex");
@@ -244,6 +240,20 @@ export function formatTarget(target: ChatTarget): string {
 /** The forum topic of a message, 0 outside topics (a reply thread is not a topic). */
 function topicOf(msg: { is_topic_message?: boolean; message_thread_id?: number }): number {
   return msg.is_topic_message ? (msg.message_thread_id ?? 0) : 0;
+}
+
+/** What the bot may do in a group or channel, from its membership there. */
+function botRights(
+  type: string,
+  member: ChatMember,
+): { status: string; canDelete: boolean; canPost: boolean } {
+  const gone = member.status === "left" || member.status === "kicked";
+  const admin = member.status === "administrator" ? member : null;
+  return {
+    status: member.status,
+    canDelete: admin?.can_delete_messages === true,
+    canPost: type === "channel" ? admin?.can_post_messages === true : !gone,
+  };
 }
 
 /** Legacy rule: a target without a thread matches only messages outside threads. */
@@ -329,8 +339,6 @@ export class TelegramChannel {
   private readonly conns = new Map<string, BotConn>();
   private readonly pending = new Map<number, PendingClaim>();
   private readonly retryTimers = new Set<NodeJS.Timeout>();
-  /** Delayed deletions of /feed notices; run at once on stop. */
-  private readonly cleanups = new Map<NodeJS.Timeout, () => Promise<unknown>>();
   /** Uploaded pictures: file → Telegram file_id, so other chats get it without a new upload. */
   private readonly photoIds = new Map<string, string>();
   /** Pictures being uploaded now: file → its file_id once there (null: the upload failed). */
@@ -517,6 +525,8 @@ export class TelegramChannel {
   private audience(siteId: string, config: TelegramSiteConfig): string[] {
     const targets = new Set(config.chats.map(formatTarget));
     for (const row of this.deps.store.telegram.list(siteId)) {
+      // A chat kept for the building whose owner turned its notices off.
+      if (!row.notify) continue;
       targets.add(formatTarget({ chatId: row.chatId, threadId: row.threadId || null }));
     }
     return [...targets];
@@ -710,6 +720,17 @@ export class TelegramChannel {
     return this.home(conn);
   }
 
+  /** The person owns the building: named in sites.yaml (`owners`) or the owner of its hub. */
+  private ownsSite(site: SiteConfig, userId: number): boolean {
+    return (this.deps.ownership?.()?.ownersOf(site.id) ?? site.owners).includes(userId);
+  }
+
+  /** `/start <building>` of this bot: what its «Додати в групу» link sends to a group. */
+  private linksBuilding(conn: BotConn, text: string | undefined): boolean {
+    const [command = "", payload = ""] = (text ?? "").trim().split(/\s+/);
+    return command.split("@")[0] === "/start" && conn.siteIds.includes(payload);
+  }
+
   /** An admin command's building: its first word when it names one, else the chat's. */
   private adminSite(conn: BotConn, ctx: Context): { siteBot: SiteBot; rest: string } {
     const match = typeof ctx.match === "string" ? ctx.match.trim() : "";
@@ -731,12 +752,6 @@ export class TelegramChannel {
     const configs = () => conn.siteIds.map((id) => (this.bots.get(id) as SiteBot).config);
     const isAdminChat = (ctx: Context) =>
       ctx.chat !== undefined && configs().some((c) => c.adminChatId === ctx.chat?.id);
-    // The developer: the user behind a private admin chat (user ids are positive, groups are not).
-    const isOwner = (ctx: Context) =>
-      ctx.from !== undefined &&
-      configs().some(
-        (c) => c.adminChatId !== undefined && c.adminChatId > 0 && c.adminChatId === ctx.from?.id,
-      );
     const isGroupAdmin = async (ctx: Context) => {
       const chatId = ctx.chat?.id as number;
       const msg = ctx.message;
@@ -750,7 +765,7 @@ export class TelegramChannel {
     bot.on("message", async (ctx, next) => {
       const msg = ctx.message;
       const chatId = msg.chat.id;
-      if (isAdminChat(ctx) || msg.chat.type === "private" || isOwner(ctx)) return next();
+      if (isAdminChat(ctx) || msg.chat.type === "private") return next();
       const { site, config } = this.siteFor(conn, ctx);
       const threadId = msg.message_thread_id ?? null;
       const isCommand = msg.entities?.some((e) => e.type === "bot_command" && e.offset === 0);
@@ -758,12 +773,21 @@ export class TelegramChannel {
         await ctx.deleteMessage().catch(() => {});
         return;
       }
-      // A /feed topic takes nothing from non-admins, commands included; a silent one keeps commands.
+      // A clean chat («Видаляти повідомлення не адмінів» in «Мої будинки») keeps the notices and the
+      // posts of its admins and of the building's owner (who need not be an admin of the group):
+      // every command goes, theirs too, unanswered. A silent one keeps commands.
       const readOnly = store.telegram.isReadOnly(site.id, chatId, topicOf(msg));
+      if (readOnly && isCommand) {
+        await ctx.deleteMessage().catch(() => {});
+        // Only an admin's «Додати в групу» link (`/start <building>`) still points the chat at it.
+        if (this.linksBuilding(conn, msg.text) && (await isGroupAdmin(ctx))) return next();
+        return;
+      }
       if (readOnly || (!isCommand && matches(config.silentChats, chatId, threadId))) {
         const fromAdmin =
           msg.sender_chat?.id === chatId ||
           msg.is_automatic_forward === true ||
+          (msg.from !== undefined && this.ownsSite(site, msg.from.id)) ||
           (msg.from !== undefined && (await conn.isChatAdmin(ctx, chatId, msg.from.id)));
         if (!fromAdmin) {
           await ctx.deleteMessage().catch(() => {});
@@ -787,7 +811,8 @@ export class TelegramChannel {
           await reply(ctx, pickText(picker.unlisted), {
             reply_markup: { inline_keyboard: picker.keyboard },
           });
-        } else await reply(ctx, startText(this.siteFor(conn, ctx).site));
+        } else
+          await reply(ctx, startText(this.siteFor(conn, ctx).site, ctx.chat.type !== "private"));
         return;
       }
       // t.me/<bot>?start=<building> (a person) or ?startgroup=<building> (a group): follow it.
@@ -849,61 +874,19 @@ export class TelegramChannel {
     bot.command("today", dayCommand("today"));
     bot.command("tomorrow", dayCommand("tomorrow"));
 
+    // A person's own notices. A group's are set by its building's owner in «Мої будинки» (the
+    // checkboxes of «Чати й канали»): /sub there only says so.
     bot.command("sub", async (ctx) => {
-      const { site } = this.siteFor(conn, ctx);
-      const chatId = ctx.chat.id;
-      const msg = ctx.message;
-      // In a group /sub (un)subscribes everyone there: only the group's admins may do it.
-      if (ctx.chat.type !== "private" && !(await isGroupAdmin(ctx))) {
-        await reply(ctx, SUB_ADMINS_ONLY_TEXT);
+      if (ctx.chat.type !== "private") {
+        await reply(ctx, SUB_PRIVATE_ONLY_TEXT);
         return;
       }
-      const threadId = msg ? topicOf(msg) : 0;
-      const subscribed = store.telegram.toggle(site.id, chatId, threadId, clock.now());
+      const { site } = this.siteFor(conn, ctx);
+      const subscribed = store.telegram.toggle(site.id, ctx.chat.id, 0, clock.now());
       await reply(ctx, subscribeText(subscribed));
       this.alert(
         site.id,
         `🔔 /sub: ${describeSender(ctx)} ${subscribed ? "підписався" : "відписався"}`,
-        { silent: true },
-      );
-    });
-
-    // Developer only, not in the menu: make a topic the bot's feed and leave no trace of it.
-    bot.command("feed", async (ctx) => {
-      const msg = ctx.message;
-      if (!isOwner(ctx) || !msg) return;
-      if (ctx.chat.type === "private") {
-        await reply(ctx, FEED_USAGE_TEXT);
-        return;
-      }
-      const { site } = this.siteFor(conn, ctx);
-      const chatId = ctx.chat.id;
-      const threadId = topicOf(msg);
-      const on = !/^(off|вимк)/i.test(ctx.match.trim());
-      if (on) store.telegram.feed(site.id, chatId, threadId, clock.now());
-      else store.telegram.unsubscribe(site.id, chatId, threadId);
-      const deleted = await ctx.deleteMessage().then(
-        () => true,
-        () => false,
-      );
-      const notice = await reply(ctx, feedText(on));
-      this.later(
-        () => ctx.api.deleteMessage(chatId, notice.message_id).catch(() => {}),
-        this.deps.noticeMs ?? NOTICE_MS,
-      );
-      const where = `chat=${chatId}${threadId ? `, thread=${threadId}` : ""}`;
-      this.alert(
-        site.id,
-        [
-          on
-            ? `🔇 /feed: ${where} підписано, писати там можуть лише адміни.`
-            : `🔊 /feed off: ${where} відписано, писати знову можуть усі.`,
-          ...(deleted
-            ? []
-            : [
-                "⚠️ Бот не зміг видалити команду: дай йому в групі адмінку з правом видаляти повідомлення, інакше тиша не працюватиме.",
-              ]),
-        ].join("\n"),
         { silent: true },
       );
     });
@@ -918,15 +901,13 @@ export class TelegramChannel {
       const joined =
         !gone &&
         (update.old_chat_member.status === "left" || update.old_chat_member.status === "kicked");
-      const admin = member.status === "administrator" ? member : null;
+      const rights = botRights(chat.type, member);
       store.telegramChats.upsert(
         {
           chatId: chat.id,
           type: chat.type,
           title: chat.title ?? null,
-          status: member.status,
-          canDelete: admin?.can_delete_messages === true,
-          canPost: chat.type === "channel" ? admin?.can_post_messages === true : !gone,
+          ...rights,
           ...(joined ? { addedBy: update.from.id } : {}),
         },
         clock.now(),
@@ -942,12 +923,14 @@ export class TelegramChannel {
         return;
       }
       // A channel takes the building of whoever added the bot (they chose it in «Мої будинки»).
-      if (chat.type === "channel" && admin?.can_post_messages && follows.length === 0) {
+      if (chat.type === "channel" && rights.canPost && follows.length === 0) {
         const siteId = this.deps.ownership?.()?.buildingOf(update.from.id) ?? null;
         const target = siteId ? this.bots.get(siteId) : undefined;
         if (!target || target.conn !== conn) return;
         store.telegram.follow(target.site.id, chat.id, 0, clock.now());
-        await bot.api.sendMessage(chat.id, followText(target.site), SEND_OPTIONS).catch(() => {});
+        await bot.api
+          .sendMessage(chat.id, followText(target.site, true), SEND_OPTIONS)
+          .catch(() => {});
         this.alert(
           target.site.id,
           `📣 Канал «${escapeHtml(chat.title)}» отримуватиме сповіщення «${escapeHtml(target.site.name)}»`,
@@ -1299,7 +1282,8 @@ export class TelegramChannel {
         },
         clock.now(),
       );
-    await say(`${startText(site)}\n\n${followText(site)}`);
+    const group = chat.type !== "private";
+    await say(`${startText(site, group)}\n\n${followText(site, group)}`);
     this.alert(site.id, `🔔 /start ${site.id}: ${describeSender(ctx)} підписався`, {
       silent: true,
     });
@@ -1469,17 +1453,6 @@ export class TelegramChannel {
     this.holdTimer = null;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
-    const cleanups = [...this.cleanups].map(([timer, run]) => {
-      clearTimeout(timer);
-      return run();
-    });
-    this.cleanups.clear();
-    if (cleanups.length > 0) {
-      await Promise.race([
-        Promise.all(cleanups),
-        new Promise((resolve) => setTimeout(resolve, CLEANUP_ON_STOP_MS)),
-      ]);
-    }
     await Promise.all(
       [...this.conns.values()].filter((c) => c.polling).map((c) => c.bot.stop().catch(() => {})),
     );
@@ -1496,9 +1469,11 @@ export class TelegramChannel {
       if (!conn.receiving || updates === "off") {
         log.info({ site: site.id, bot: bot.botInfo.username }, "telegram bot ready (send only)");
         this.markConnected(conn);
+        void this.learnChats(conn);
         return;
       }
       await bot.api.setMyCommands(COMMANDS);
+      await bot.api.setMyCommands(GROUP_COMMANDS, { scope: { type: "all_group_chats" } });
       if (config.webApp) {
         await bot.api.setChatMenuButton({
           menu_button: {
@@ -1529,6 +1504,7 @@ export class TelegramChannel {
         log.info({ site: site.id, bot: bot.botInfo.username }, "telegram polling started");
       }
       this.markConnected(conn);
+      void this.learnChats(conn);
     } catch (err) {
       log.warn({ site: site.id, err: String(err) }, "telegram bot not connected, retrying in 30 s");
       this.retry(conn);
@@ -1541,13 +1517,43 @@ export class TelegramChannel {
     this.deps.outbox.resume();
   }
 
-  /** Run a cleanup later (or at once on stop). */
-  private later(run: () => Promise<unknown>, ms: number): void {
-    const timer = setTimeout(() => {
-      this.cleanups.delete(timer);
-      void run();
-    }, ms);
-    this.cleanups.set(timer, run);
+  /**
+   * Groups and channels that follow a building while the core has never heard from Telegram about
+   * the bot there (followed before the core kept track of its chats, or while another program ran
+   * the bot): at the start it asks Telegram their name and the bot's rights, so «Мої будинки» shows
+   * the name and warns about a right the bot lacks. A chat the bot cannot see is left as it is: the
+   * next notice finds out whether it is gone.
+   */
+  private async learnChats(conn: BotConn): Promise<void> {
+    const { store, clock, log } = this.deps;
+    const unknown = new Set<number>();
+    for (const siteId of conn.siteIds) {
+      for (const row of store.telegram.list(siteId)) {
+        if (row.chatId < 0 && !store.telegramChats.get(row.chatId)) unknown.add(row.chatId);
+      }
+    }
+    for (const chatId of unknown) {
+      if (this.stopped) return;
+      await conn.pace(this.deps.paceMs ?? 40);
+      try {
+        const chat = await conn.bot.api.getChat(chatId);
+        const member = await conn.bot.api.getChatMember(chatId, conn.bot.botInfo.id);
+        store.telegramChats.upsert(
+          {
+            chatId,
+            type: chat.type,
+            title: "title" in chat ? (chat.title ?? null) : null,
+            ...botRights(chat.type, member),
+          },
+          clock.now(),
+        );
+      } catch (err) {
+        log.warn(
+          { site: this.home(conn).site.id, chat: chatId, err: String(err) },
+          "telegram chat not learned",
+        );
+      }
+    }
   }
 
   private retry(conn: BotConn): void {

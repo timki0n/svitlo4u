@@ -162,7 +162,7 @@ async function start(
       fetch: fakeYasnoAddresses,
       listen: false,
       images: null,
-      telegram: { transformer: tg.transformer, botInfo: BOT_INFO, paceMs: 0, noticeMs: 0 },
+      telegram: { transformer: tg.transformer, botInfo: BOT_INFO, paceMs: 0 },
     },
   );
   core.telegram.start();
@@ -485,7 +485,7 @@ describe("hub owners (integration)", () => {
     expect(put.json().siteId).toBe("4u");
   });
 
-  it("«Мої будинки» lists the building's groups and channels: feed, the rights it needs, removal", async () => {
+  it("«Мої будинки» lists the building's groups and channels: their ticks, the rights they need, removal", async () => {
     const { core: c, tg, clock } = await start();
     const { site } = await claim(c, tg, "Дім");
     const auth = { authorization: `tma ${initData(OWNER, clock.now())}` };
@@ -530,6 +530,7 @@ describe("hub owners (integration)", () => {
         kind: "channel",
         title: "Канал дому",
         feed: false,
+        notify: true,
         bot: "ok",
         fixed: false,
       },
@@ -539,6 +540,7 @@ describe("hub owners (integration)", () => {
         kind: "group",
         title: "Сусіди",
         feed: false,
+        notify: true,
         bot: "ok",
         fixed: false,
       },
@@ -547,27 +549,45 @@ describe("hub owners (integration)", () => {
       "https://t.me/svitlo4u_test_bot?startchannel&admin=post_messages",
     );
 
-    // A feed without the right to delete: the owner is told what to give the bot.
-    const feed = await c.app.inject({
-      method: "POST",
-      url: "/api/v1/me/chats/-500/feed",
-      headers: auth,
-      payload: { threadId: 0, on: true },
-    });
-    expect(feed.json().buildings[0].chats[1]).toMatchObject({ feed: true, bot: "no-delete" });
+    const tick = (chatId: number, what: "feed" | "notify", on: boolean, headers = auth) =>
+      c.app.inject({
+        method: "POST",
+        url: `/api/v1/me/chats/${chatId}/${what}`,
+        headers,
+        payload: { threadId: 0, on },
+      });
+
+    // «Видаляти повідомлення не адмінів» without the right to delete: the owner is told what to
+    // give the bot.
+    const clean = await tick(-500, "feed", true);
+    expect(clean.json().buildings[0].chats[1]).toMatchObject({ feed: true, bot: "no-delete" });
     await post(
       c,
       member(group, OWNER, "member", { status: "administrator", can_delete_messages: true }),
     );
     expect((await me()).buildings[0].chats[1]).toMatchObject({ feed: true, bot: "ok" });
+
+    // «Надсилати сповіщення» unticked: the group keeps its building and stays clean, no notices.
+    const quiet = await tick(-500, "notify", false);
+    expect(quiet.json().buildings[0].chats[1]).toMatchObject({ notify: false, feed: true });
+    expect(c.store.telegram.sitesOf(-500)).toEqual([site.id]);
+    // A channel needs the right to post only while its notices are on.
+    await post(
+      c,
+      member(channel, OWNER, "administrator", {
+        status: "administrator",
+        can_post_messages: false,
+      }),
+    );
+    expect((await me()).buildings[0].chats[0]).toMatchObject({ notify: true, bot: "no-post" });
+    await tick(-1001, "notify", false);
+    expect((await me()).buildings[0].chats[0]).toMatchObject({ notify: false, bot: "ok" });
+
     // Someone else's chats are not theirs to change.
-    const foreign = await c.app.inject({
-      method: "POST",
-      url: "/api/v1/me/chats/-500/feed",
-      headers: { authorization: `tma ${initData(8, clock.now())}` },
-      payload: { threadId: 0, on: false },
-    });
-    expect(foreign.statusCode).toBe(403);
+    const stranger = { authorization: `tma ${initData(8, clock.now())}` };
+    expect((await tick(-500, "feed", false, stranger)).statusCode).toBe(403);
+    expect((await tick(-500, "notify", true, stranger)).statusCode).toBe(403);
+    expect((await me()).buildings[0].chats[1]).toMatchObject({ notify: false, feed: true });
 
     // Removed from «Мої будинки»: no more notices there, the bot leaves.
     const removed = await c.app.inject({
@@ -1245,7 +1265,7 @@ describe("/start: a person chooses their building (integration)", () => {
     const { core: c, tg } = await withMore();
     const group = { id: -500, type: "supergroup" };
     await post(c, message(group, 9, "/start"));
-    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "4u")));
+    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "4u"), true));
     expect(tg.lastTo(-500)?.payload.reply_markup).toBeUndefined();
     expect(c.store.telegram.sitesOf(-500)).toEqual([]);
 
@@ -1253,7 +1273,7 @@ describe("/start: a person chooses their building (integration)", () => {
     await post(c, message(group, 9, "/start dim-2"));
     expect(c.store.telegram.sitesOf(-500)).toEqual(["dim-2"]);
     await post(c, message(group, 9, "/start"));
-    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "dim-2")));
+    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "dim-2"), true));
     expect(tg.lastTo(-500)?.payload.reply_markup).toBeUndefined();
   });
 });

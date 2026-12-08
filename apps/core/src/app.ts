@@ -67,7 +67,6 @@ export type CoreDeps = {
     /** Skip getMe (absent: the bot connects through `transformer` like in production). */
     botInfo?: UserFromGetMe;
     paceMs?: number;
-    noticeMs?: number;
   };
   /** Validate every API response against the contract (default: on under Vitest). */
   strictApi?: boolean;
@@ -252,7 +251,6 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
           transformer: deps.telegram.transformer,
           ...(deps.telegram.botInfo ? { botInfo: deps.telegram.botInfo } : {}),
           ...(deps.telegram.paceMs !== undefined ? { paceMs: deps.telegram.paceMs } : {}),
-          ...(deps.telegram.noticeMs !== undefined ? { noticeMs: deps.telegram.noticeMs } : {}),
         }
       : {}),
   });

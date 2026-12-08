@@ -255,6 +255,7 @@ export class HubOwnership {
           feed: (config?.silentChats ?? []).some(
             (s) => s.chatId === t.chatId && s.threadId === t.threadId,
           ),
+          notify: true,
           bot: "ok",
           fixed: true,
         } satisfies OwnedChat;
@@ -264,9 +265,10 @@ export class HubOwnership {
       ...followed.map((row) => {
         const chat = store.telegramChats.get(row.chatId);
         const kind = chat?.type === "channel" ? "channel" : "group";
+        // A right the bot lacks for what is ticked: posting the notices, deleting the rest.
         const bot =
           kind === "channel"
-            ? chat && !chat.canPost
+            ? row.notify && chat && !chat.canPost
               ? "no-post"
               : "ok"
             : row.readOnly && chat && !chat.canDelete
@@ -278,6 +280,7 @@ export class HubOwnership {
           kind,
           title: chat?.title ?? null,
           feed: row.readOnly,
+          notify: row.notify,
           bot,
           fixed: false,
         } satisfies OwnedChat;

@@ -1,8 +1,8 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AddressSearch, debounced } from "./AddressSearch.tsx";
 import { type AddressLookup, type AddressPick, ApiError, api, type Me } from "./api.ts";
 import { inMiniApp } from "./telegram.ts";
-import { BackLink, Header, Icon } from "./ui.tsx";
+import { BackLink, Check, Header, Icon } from "./ui.tsx";
 
 /**
  * «Знайти мій будинок» (#/add): any Kyiv address from YASNO's search — the street, the house. Where
@@ -277,23 +277,6 @@ function RequestCard({
       </form>
       {me?.admin && <AttachAddress pick={pick} onAttached={onAttached} />}
     </section>
-  );
-}
-
-function Check({
-  checked,
-  onChange,
-  children,
-}: {
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  children: ReactNode;
-}) {
-  return (
-    <label className="check">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span>{children}</span>
-    </label>
   );
 }
 

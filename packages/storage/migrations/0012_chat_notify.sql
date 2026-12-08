@@ -1,0 +1,1 @@
+ALTER TABLE `telegram_subscribers` ADD `notify` integer DEFAULT true NOT NULL;

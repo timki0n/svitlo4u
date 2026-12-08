@@ -27,8 +27,13 @@ export type OwnedChat = {
   threadId: number;
   kind: "group" | "channel";
   title: string | null;
-  /** A feed: only the chat's admins write there, the bot deletes the rest. */
+  /**
+   * Clean («Видаляти повідомлення не адмінів»): the bot deletes every message but its admins' and
+   * every command, theirs too.
+   */
   feed: boolean;
+  /** The building's notices come here («Надсилати сповіщення»). */
+  notify: boolean;
   /** What is missing for it to work: ok, or the right the bot needs. */
   bot: "ok" | "no-delete" | "no-post";
   /** Set in sites.yaml (the server): shown, not changed here. */

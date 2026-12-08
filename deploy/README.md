@@ -85,13 +85,15 @@ The `cloudflared` image is pinned and Dependabot bumps it daily, so merging its 
 
 One bot serves many buildings: the sites that name the same `botTokenEnv` share it, and so do the
 buildings hub owners create (below). A chat talks about the building it follows — a chat listed in
-the site's `chats`, a `/sub` or a `t.me/<bot>?start=<building>` link, `?startgroup=<building>` for
-a group (its admin adds the bot) — a person's own building in a private chat, else the first site
+the site's `chats`, a `t.me/<bot>?start=<building>` link (or `/sub` in a private chat),
+`?startgroup=<building>` for a group (its admin adds the bot; «Додати в групу» in «Мої будинки») —
+a person's own building in a private chat, else the first site
 in `config/sites.yaml` (ЖК 4U). A site may still have a bot of its own (another token):
 
 1. @BotFather → `/newbot` → put the token into `deploy/.env` under the name from `botTokenEnv`.
-2. For silent topics (`silentChats` or `/feed`) the bot must see all messages and delete them:
-   @BotFather → `/setprivacy` → Disable, and make the bot a group admin with "Delete messages".
+2. For silent topics (`silentChats`) and clean chats (below) the bot must see all messages and
+   delete them: @BotFather → `/setprivacy` → Disable, and make the bot a group admin with
+   "Delete messages".
 3. With `PUBLIC_URL` set, the core registers the webhook itself on start
    (`/telegram/<site id>`, checked with a secret token derived from the bot token) and the command menu.
 4. `shadow: true` (the default) sends every announcement only to `adminChatId`, marked and with the
@@ -101,7 +103,8 @@ in `config/sites.yaml` (ЖК 4U). A site may still have a bot of its own (anothe
    (a Telegram Mini App); the core sets it on start. For an «Open» button in the bot's profile
    too: @BotFather → `/mybots` → the bot → Bot Settings → Configure Mini App → the same URL.
 
-Commands: `/start`, `/status`, `/today`, `/tomorrow`, `/sub` (personal notifications); in the admin
+Commands: `/start`, `/status`, `/today`, `/tomorrow`, `/sub` (personal notifications, in a private
+chat only: in a group it says so and changes nothing); in the admin
 chat also `/health`, `/stats`, `/notify <HTML>` (announcement to all chats of the site),
 `/testscreenshot [завтра]` (the schedule picture, to check how it looks) and `/hubs` (every hub,
 its building, owner and last report). The first word of an admin command may name the building:
@@ -128,13 +131,19 @@ building only, it becomes the person's own, the admin chat gets a note. Building
 describes the building the group follows. Until a person chooses, the other commands answer about
 ЖК 4U.
 
-`/feed` is for the developer only (the user of a private `adminChatId`) and is not in the menu.
-Sent in a group topic (or a group without topics), it subscribes that topic and makes it read-only:
-the bot deletes every message there, commands included, except those of the group's admins and
-the developer. The command is deleted at once and the bot's notice after 10 s; the admin chat
-gets a note, with a warning if the bot may not delete messages there. `/feed off` undoes it, as
-does `/sub` from a group admin. Without `/setprivacy` → Disable or the admin right the bot sees
-nothing to delete.
+A group (or its topic) and a channel that follow a building are set by the building's owner in
+«Мої будинки» → «Чати й канали», one checkbox each: «Надсилати сповіщення» (on when the bot
+comes; off, the chat keeps its building for `/status` but gets no notices) and, for a group,
+«Видаляти повідомлення не адмінів» — a clean chat: the bot deletes every message there but those
+of the group's admins and of the building's owners (`owners` in `sites.yaml`, its hub's owner:
+they need not be the group's admins), and every command, theirs too, unanswered (only an admin's
+«Додати в групу» link still points the chat at a building). The row warns when the bot lacks the
+right a tick needs (to delete in a group, to post in a channel). A group that becomes a supergroup
+keeps its ticks. `silentChats` in `sites.yaml` stay as they were: messages of others than the
+admins and owners go, commands are answered. Without `/setprivacy` → Disable or the admin right the
+bot sees nothing to delete. A chat that follows a building but that the core never heard about from
+Telegram (followed before it kept track of the bot's chats) is looked up at the start: its name and
+the bot's rights there.
 
 Schedule notices carry a picture of that day's schedule card. The `renderer` service (headless
 Chromium) opens the core's own `#/render/<site>/<today|tomorrow>` page and the core sends the

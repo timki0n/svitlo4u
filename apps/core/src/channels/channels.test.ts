@@ -12,7 +12,7 @@ import { loadConfig } from "../config.ts";
 import type { CoreEvents } from "../runtime/bus.ts";
 import { ManualClock } from "../runtime/clock.ts";
 import type { ScheduleImages } from "../services/images.ts";
-import { powerLabel, statusText } from "./messages.ts";
+import { powerLabel, SUB_PRIVATE_ONLY_TEXT, statusText } from "./messages.ts";
 import { PLUG_SILENT_ALERT_MS, STARTUP_ALERT_DELAY_MS, ZIGBEE_START_ALERT_MS } from "./notifier.ts";
 import { PHOTO_ATTEMPTS, SEND_HOLD_MAX_MS, webhookSecret } from "./telegram.ts";
 
@@ -78,12 +78,13 @@ function fakeTelegram() {
   };
 }
 
-function sitesYaml(telegram: string) {
+function sitesYaml(telegram: string, owners: readonly number[] = []) {
   return `
 sites:
   - id: 4u
     name: ЖК 4U
     yasno: { region: 25, dso: 902, group: "12.1" }
+    owners: [${owners.join(", ")}]
     devices:
       - { id: esp-4u, kind: esp, transport: udp, secretEnv: ESP_4U_SECRET }
     telegram:
@@ -118,11 +119,13 @@ async function start(
     images?: ScheduleImages | null;
     /** Connect like in production: getMe, commands, webhook through the fake. */
     getMe?: boolean;
+    /** ЖК 4U's owners (sites.yaml). */
+    owners?: readonly number[];
   } = {},
 ) {
   const tg = options.tg ?? fakeTelegram();
   const clock = options.clock ?? new ManualClock(T0);
-  writeFileSync(join(dir, "sites.yaml"), sitesYaml(telegramYaml));
+  writeFileSync(join(dir, "sites.yaml"), sitesYaml(telegramYaml, options.owners));
   const config = {
     ...loadConfig({ LOG_LEVEL: "silent", PUBLIC_URL: "https://svitlo4u.test" }),
     host: "127.0.0.1",
@@ -140,7 +143,6 @@ async function start(
       transformer: tg.transformer,
       ...(options.getMe ? {} : { botInfo: BOT_INFO }),
       paceMs: 0,
-      noticeMs: 0,
     },
     ...(options.images !== undefined ? { images: options.images } : {}),
   });
@@ -210,7 +212,14 @@ describe("Telegram channel", () => {
       secret_token: webhookSecret(TOKEN),
       allowed_updates: ["message", "callback_query", "my_chat_member"],
     });
-    expect(tg.calls.some((c) => c.method === "setMyCommands")).toBe(true);
+    const menus = tg.calls.filter((c) => c.method === "setMyCommands").map((c) => c.payload);
+    const commands = (menu: Record<string, unknown> | undefined) =>
+      ((menu?.commands ?? []) as { command: string }[]).map((c) => c.command);
+    expect(menus).toHaveLength(2);
+    expect(commands(menus[0])).toEqual(["status", "today", "tomorrow", "sub", "start"]);
+    // Groups: no /sub (a person's own, in a private chat) and no choice of a building.
+    expect(menus[1]?.scope).toEqual({ type: "all_group_chats" });
+    expect(commands(menus[1])).toEqual(["status", "today", "tomorrow"]);
     expect(tg.calls.some((c) => c.method === "setChatMenuButton")).toBe(false);
     // The hello waits until the detector has settled the power state.
     const hello = () =>
@@ -440,6 +449,75 @@ describe("Telegram channel", () => {
     expect(tg.sentTo(-100500)).toHaveLength(1);
     expect(c.store.telegram.list("4u").map((s) => s.chatId)).toEqual([-100500]);
   });
+
+  it("at the start asks Telegram about followed groups and channels it never heard of", async () => {
+    // Followed before the core kept track of the bot's chats: ЖК 4U's group topic and a channel;
+    // a group it knows, one the bot was removed from meanwhile, a person.
+    const before = (await start(LIVE_CHATS)).core;
+    for (const chatId of [-1005, -1006, -1009, -1010, 7]) {
+      before.store.telegram.follow("4u", chatId, chatId === -1005 ? 12 : 0);
+    }
+    before.store.telegramChats.touch({ chatId: -1009, type: "supergroup", title: "Знайомий" });
+    await before.stop();
+    core = null;
+
+    const tg = fakeTelegram();
+    tg.respondWith(({ method, payload }) => {
+      const chatId = payload.chat_id;
+      if (chatId === -1010) {
+        return { ok: false, error_code: 403, description: "Forbidden: bot was kicked" };
+      }
+      if (method === "getChat") {
+        return {
+          ok: true,
+          result:
+            chatId === -1006
+              ? { id: chatId, type: "channel", title: "Новини 4U" }
+              : { id: chatId, type: "supergroup", title: "Мешканці 4U", is_forum: true },
+        };
+      }
+      if (method === "getChatMember") {
+        // An admin of both, but the channel's owner never let it post.
+        return {
+          ok: true,
+          result: {
+            status: "administrator",
+            user: BOT_INFO,
+            can_delete_messages: chatId === -1005,
+            can_post_messages: false,
+          },
+        };
+      }
+      return undefined;
+    });
+    const { core: c } = await start(LIVE_CHATS, { tg });
+    const asked = (method: string) =>
+      tg.calls.filter((x) => x.method === method).map((x) => x.payload);
+    await vi.waitFor(() => expect(asked("getChat")).toHaveLength(3));
+    await flush(c);
+    expect(new Set(asked("getChat").map((p) => p.chat_id))).toEqual(new Set([-1005, -1006, -1010]));
+    // About the bot itself there.
+    expect(asked("getChatMember").map((p) => p.user_id)).toEqual([BOT_INFO.id, BOT_INFO.id]);
+    expect(c.store.telegramChats.get(-1005)).toMatchObject({
+      type: "supergroup",
+      title: "Мешканці 4U",
+      status: "administrator",
+      canDelete: true,
+      canPost: true,
+      addedBy: null,
+    });
+    expect(c.store.telegramChats.get(-1006)).toMatchObject({ type: "channel", canPost: false });
+    // The one it could not see stays followed: the next notice finds out whether it is gone.
+    expect(c.store.telegramChats.get(-1010)).toBeNull();
+    expect(c.store.telegram.ofChat(-1010)).toHaveLength(1);
+    // «Мої будинки» shows their names and the right the bot lacks.
+    expect(c.ownership.chatsOf("4u")).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ chatId: -1005, threadId: 12, title: "Мешканці 4U", bot: "ok" }),
+        expect.objectContaining({ chatId: -1006, title: "Новини 4U", bot: "no-post" }),
+      ]),
+    );
+  });
 });
 
 describe("Telegram commands (webhook)", () => {
@@ -545,36 +623,6 @@ describe("Telegram commands (webhook)", () => {
     ]);
   });
 
-  it("/sub in a group: only its admins, and a topic subscribes just that topic", async () => {
-    const { core: c, tg } = await start(LIVE_CHATS);
-    const forum = { id: -1005, type: "supergroup" };
-    const inTopic = { message_thread_id: 12, is_topic_message: true };
-    await postUpdate(c, message(forum, "/sub", inTopic)); // Ann is a regular member
-    await vi.waitFor(() => expect(tg.sentTo(-1005)).toHaveLength(1));
-    expect(tg.sentTo(-1005)[0]?.payload).toMatchObject({
-      text: "🔒 Підписати групу чи топік на сповіщення може лише адміністратор групи.",
-      message_thread_id: 12,
-    });
-    expect(c.store.telegram.list("4u")).toEqual([]);
-
-    tg.respondWith((call) =>
-      call.method === "getChatMember"
-        ? { ok: true, result: { status: "administrator", user: { id: 8 } } }
-        : undefined,
-    );
-    await postUpdate(
-      c,
-      message(forum, "/sub", { ...inTopic, from: { id: 8, is_bot: false, first_name: "Admin" } }),
-    );
-    await vi.waitFor(() => expect(c.store.telegram.list("4u")).toHaveLength(1));
-    expect(c.store.telegram.list("4u")[0]).toMatchObject({ chatId: -1005, threadId: 12 });
-
-    // Announcements now reach that topic.
-    c.bus.emit("power.changed", powerEvent("off"));
-    await flush(c);
-    expect(tg.sentTo(-1005).at(-1)?.payload).toMatchObject({ message_thread_id: 12 });
-  });
-
   it("deletes commands in blocked chats and non-admin messages in silent topics", async () => {
     const { core: c, tg } = await start(LIVE_CHATS);
     await postUpdate(c, message({ id: -1003, type: "supergroup" }, "/status"));
@@ -620,91 +668,138 @@ describe("Telegram commands (webhook)", () => {
     expect(tg.calls.some((x) => x.method === "deleteMessage")).toBe(false);
   });
 
-  it("/feed: the developer makes a topic the feed, leaving no trace in it", async () => {
+  it("a clean chat keeps its admins' posts and the notices; every command goes, an admin's too", async () => {
     const { core: c, tg } = await start(LIVE_CHATS);
     const forum = { id: -1005, type: "supergroup" };
     const inTopic = { message_thread_id: 12, is_topic_message: true };
-    const owner = { from: { id: ADMIN, is_bot: false, first_name: "Dev" } };
+    const member = { from: { id: 8, is_bot: false, first_name: "Bob" } };
     const deletedIds = () =>
       tg.calls.filter((x) => x.method === "deleteMessage").map((x) => x.payload.message_id);
+    // «Видаляти повідомлення не адмінів» ticked for the topic in «Мої будинки»; Ann (7) is the
+    // group's admin, Bob is not.
+    c.store.telegram.follow("4u", -1005, 12);
+    c.store.telegram.setReadOnly("4u", -1005, 12, true);
+    tg.respondWith((call) =>
+      call.method === "getChatMember"
+        ? {
+            ok: true,
+            result: {
+              status: call.payload.user_id === 7 ? "administrator" : "member",
+              user: { id: call.payload.user_id },
+            },
+          }
+        : undefined,
+    );
 
-    // Not the developer, not even a group admin: ignored.
+    await postUpdate(c, message(forum, "hello", { ...inTopic, ...member }));
+    await postUpdate(c, message(forum, "/status", { ...inTopic, ...member }));
+    await postUpdate(c, message(forum, "/status", inTopic));
+    await vi.waitFor(() => expect(deletedIds()).toHaveLength(3));
+    // An admin's post stays; another topic is not clean.
+    await postUpdate(c, message(forum, "Світло дадуть о 18:00", inTopic));
+    await postUpdate(
+      c,
+      message(forum, "elsewhere", { message_thread_id: 13, is_topic_message: true, ...member }),
+    );
+    await flush(c);
+    expect(deletedIds()).toHaveLength(3);
+    // The commands went unanswered.
+    expect(tg.sentTo(-1005)).toHaveLength(0);
+
+    // Only an admin's «Додати в групу» link still works there, and it goes too.
+    await postUpdate(c, message(forum, "/start 4u", { ...inTopic, ...member }));
+    await postUpdate(c, message(forum, "/start 4u", inTopic));
+    await vi.waitFor(() => expect(tg.sentTo(-1005)).toHaveLength(1));
+    await flush(c);
+    expect(deletedIds()).toHaveLength(5);
+    expect(tg.sentTo(-1005)).toHaveLength(1);
+    expect(c.store.telegram.isReadOnly("4u", -1005, 12)).toBe(true);
+
+    // The notices still come.
+    c.bus.emit("power.changed", powerEvent("off"));
+    await flush(c);
+    expect(tg.sentTo(-1005)).toHaveLength(2);
+    expect(tg.sentTo(-1005).at(-1)?.payload).toMatchObject({ message_thread_id: 12 });
+
+    // Unticked: anyone writes there again.
+    c.store.telegram.setReadOnly("4u", -1005, 12, false);
+    await postUpdate(c, message(forum, "free again", { ...inTopic, ...member }));
+    await flush(c);
+    expect(deletedIds()).toHaveLength(5);
+  });
+
+  it("the building's owner writes in its clean chat like an admin there; their commands go too", async () => {
+    // ЖК 4U's owner (9) is a plain member of the residents' group: the fake says so of everyone.
+    const { core: c, tg } = await start(LIVE_CHATS, { owners: [9] });
+    const forum = { id: -1005, type: "supergroup" };
+    const inTopic = { message_thread_id: 12, is_topic_message: true };
+    const owner = { from: { id: 9, is_bot: false, first_name: "Owner" } };
+    const deleted = () => tg.calls.filter((x) => x.method === "deleteMessage");
+    c.store.telegram.follow("4u", -1005, 12);
+    c.store.telegram.setReadOnly("4u", -1005, 12, true);
+
+    await postUpdate(c, message(forum, "Світло дадуть о 18:00", { ...inTopic, ...owner }));
+    await flush(c);
+    expect(deleted()).toHaveLength(0);
+    // No need to ask Telegram whether the owner is the group's admin.
+    const askedAbout = tg.calls.filter((x) => x.method === "getChatMember");
+    expect(askedAbout.filter((x) => x.payload.user_id === 9)).toEqual([]);
+
+    await postUpdate(c, message(forum, "/status", { ...inTopic, ...owner }));
+    await vi.waitFor(() => expect(deleted()).toHaveLength(1));
+    await flush(c);
+    expect(tg.sentTo(-1005)).toHaveLength(0);
+    // Anyone else who is not an admin there still goes.
+    await postUpdate(c, message(forum, "hello", inTopic));
+    await vi.waitFor(() => expect(deleted()).toHaveLength(2));
+  });
+
+  it("a chat with its notices off keeps its building but gets none", async () => {
+    const { core: c, tg } = await start(LIVE_CHATS);
+    const chat = { id: -1008, type: "supergroup" };
+    c.store.telegram.follow("4u", -1008, 0);
+    c.store.telegram.setNotify("4u", -1008, 0, false);
+    c.bus.emit("power.changed", powerEvent("off"));
+    await flush(c);
+    expect(tg.sentTo(-1008)).toHaveLength(0);
+    // Its commands still answer about its building.
+    await postUpdate(c, message(chat, "/status"));
+    await vi.waitFor(() => expect(tg.sentTo(-1008)).toHaveLength(1));
+    // Ticked again: the notices come.
+    c.store.telegram.setNotify("4u", -1008, 0, true);
+    c.bus.emit("power.changed", powerEvent("on"));
+    await flush(c);
+    expect(tg.sentTo(-1008)).toHaveLength(2);
+  });
+
+  it("/sub in a group is a person's own switch: it says so there and changes nothing", async () => {
+    const { core: c, tg } = await start(LIVE_CHATS);
+    const forum = { id: -1005, type: "supergroup" };
+    const inTopic = { message_thread_id: 12, is_topic_message: true };
     tg.respondWith((call) =>
       call.method === "getChatMember"
         ? { ok: true, result: { status: "administrator", user: { id: 7 } } }
         : undefined,
     );
-    await postUpdate(c, message(forum, "/feed", inTopic));
-    await flush(c);
+    // Its admin too: a group's notices are ticked in «Мої будинки».
+    await postUpdate(c, message(forum, "/sub", inTopic));
+    await vi.waitFor(() => expect(tg.sentTo(-1005)).toHaveLength(1));
+    expect(tg.sentTo(-1005)[0]?.payload).toMatchObject({
+      text: SUB_PRIVATE_ONLY_TEXT,
+      message_thread_id: 12,
+    });
     expect(c.store.telegram.list("4u")).toEqual([]);
-    expect(tg.sentTo(-1005)).toHaveLength(0);
-    tg.respondWith(() => undefined);
-
-    const command = message(forum, "/feed", { ...inTopic, ...owner });
-    await postUpdate(c, command);
-    await vi.waitFor(() => expect(deletedIds()).toHaveLength(2));
-    const notice = tg.sentTo(-1005)[0];
-    expect(notice?.payload).toMatchObject({ message_thread_id: 12 });
-    expect(String(notice?.payload.text)).toMatch(/^🔔 Сюди приходитимуть сповіщення/);
-    // The command and then the bot's own notice are gone.
-    const deletions = tg.calls.filter((x) => x.method === "deleteMessage").map((x) => x.payload);
-    expect(deletions[0]).toMatchObject({ chat_id: -1005, message_id: command.message.message_id });
-    expect(deletions[1]?.chat_id).toBe(-1005);
-    expect(deletions[1]?.message_id).not.toBe(command.message.message_id);
-    expect(c.store.telegram.list("4u")[0]).toMatchObject({
-      chatId: -1005,
-      threadId: 12,
-      readOnly: true,
-    });
-    await vi.waitFor(() =>
-      expect(tg.sentTo(ADMIN).some((m) => String(m.payload.text).startsWith("🔇 /feed"))).toBe(
-        true,
-      ),
-    );
-
-    // Members can no longer write there, commands included; the developer still can.
-    await postUpdate(c, message(forum, "hello", inTopic));
-    await postUpdate(c, message(forum, "/status", inTopic));
-    await vi.waitFor(() => expect(deletedIds()).toHaveLength(4));
-    await postUpdate(c, message(forum, "ok", { ...inTopic, ...owner }));
-    await postUpdate(
-      c,
-      message(forum, "elsewhere", { message_thread_id: 13, is_topic_message: true }),
-    );
+    // A group that follows its building keeps it as it was; /feed is gone.
+    const group = { id: -1007, type: "supergroup" };
+    c.store.telegram.follow("4u", -1007, 0);
+    await postUpdate(c, message(group, "/sub"));
+    await postUpdate(c, message(group, "/feed"));
+    await vi.waitFor(() => expect(tg.sentTo(-1007)).toHaveLength(1));
     await flush(c);
-    expect(deletedIds()).toHaveLength(4);
-    expect(tg.sentTo(-1005)).toHaveLength(1);
-
-    // Announcements reach the topic.
-    c.bus.emit("power.changed", powerEvent("off"));
-    await flush(c);
-    expect(tg.sentTo(-1005).at(-1)?.payload).toMatchObject({ message_thread_id: 12 });
-
-    // /feed off undoes both.
-    await postUpdate(c, message(forum, "/feed off", { ...inTopic, ...owner }));
-    await vi.waitFor(() => expect(c.store.telegram.list("4u")).toEqual([]));
-    // the command and the notice (deleted by a timer: wait for it, not for the event loop)
-    await vi.waitFor(() => expect(deletedIds()).toHaveLength(6));
-    await postUpdate(c, message(forum, "free again", inTopic));
-    await flush(c);
-    expect(deletedIds()).toHaveLength(6);
-  });
-
-  it("/feed tells the admin when the bot cannot delete messages", async () => {
-    const { core: c, tg } = await start(LIVE_CHATS);
-    const command = message({ id: -1006, type: "supergroup" }, "/feed", {
-      from: { id: ADMIN, is_bot: false, first_name: "Dev" },
-    });
-    tg.respondWith((call) =>
-      call.method === "deleteMessage" && call.payload.message_id === command.message.message_id
-        ? { ok: false, error_code: 400, description: "Bad Request: message can't be deleted" }
-        : undefined,
-    );
-    await postUpdate(c, command);
-    await vi.waitFor(() =>
-      expect(tg.sentTo(ADMIN).some((m) => String(m.payload.text).includes("⚠️"))).toBe(true),
-    );
-    expect(c.store.telegram.isReadOnly("4u", -1006, 0)).toBe(true);
+    expect(tg.sentTo(-1007)).toHaveLength(1);
+    expect(c.store.telegram.list("4u")).toMatchObject([
+      { chatId: -1007, threadId: 0, notify: true, readOnly: false },
+    ]);
   });
 
   it("admin commands work only in the admin chat", async () => {

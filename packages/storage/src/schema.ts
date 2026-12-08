@@ -461,8 +461,16 @@ export const telegramSubscribers = sqliteTable(
       .references(() => sites.id),
     chatId: integer("chat_id").notNull(),
     threadId: integer("thread_id").notNull().default(0),
-    /** A feed topic (/feed): only its admins may write there, the bot deletes everything else. */
+    /**
+     * A clean chat («Видаляти повідомлення не адмінів» in «Мої будинки»): the bot deletes every
+     * message but its admins' and every command, theirs too.
+     */
     readOnly: integer("read_only", { mode: "boolean" }).notNull().default(false),
+    /**
+     * The building's notices come here («Надсилати сповіщення»); off, the chat still belongs to the
+     * building (its /status, its clean-up).
+     */
+    notify: integer("notify", { mode: "boolean" }).notNull().default(true),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [primaryKey({ columns: [t.siteId, t.chatId, t.threadId] })],

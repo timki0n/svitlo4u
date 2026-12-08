@@ -130,8 +130,11 @@ export const api = {
   renameHub: (hubId: string, name: string) =>
     signed<Me>("POST", `/api/v1/me/hubs/${hubId}/name`, { name }),
   releaseHub: (hubId: string) => signed<Me>("POST", `/api/v1/me/hubs/${hubId}/release`),
-  setChatFeed: (chatId: number, threadId: number, on: boolean) =>
+  // a chat's ticks: «Видаляти повідомлення не адмінів», «Надсилати сповіщення»
+  setChatClean: (chatId: number, threadId: number, on: boolean) =>
     signed<Me>("POST", `/api/v1/me/chats/${chatId}/feed`, { threadId, on }),
+  setChatNotify: (chatId: number, threadId: number, on: boolean) =>
+    signed<Me>("POST", `/api/v1/me/chats/${chatId}/notify`, { threadId, on }),
   removeChat: (chatId: number, threadId: number) =>
     signed<Me>("POST", `/api/v1/me/chats/${chatId}/remove`, { threadId }),
   // my building moved: its address and the queue YASNO gives it

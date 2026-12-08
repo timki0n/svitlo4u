@@ -1698,6 +1698,19 @@ a {
   color: var(--muted);
 }
 
+/* a chat's ticks in «Мої будинки»: a note or a missing right under the words of its tick */
+.chat-ticks {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 4px 0 6px;
+}
+
+.chat-ticks .check-about,
+.chat-ticks .warn-line {
+  margin: 4px 0 0 34px;
+}
+
 /* the consent under «Залишити заявку»: a footnote, not a question */
 .consent {
   margin: -4px 0 0;

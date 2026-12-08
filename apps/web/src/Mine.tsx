@@ -11,7 +11,7 @@ import {
 import { duration, hhmm } from "./format.ts";
 import { forgetRecent, type Live, recentSites, type SiteRef } from "./live.ts";
 import { inMiniApp, openTelegramLink } from "./telegram.ts";
-import { BackLink, Header, Icon } from "./ui.tsx";
+import { BackLink, Check, Header, Icon } from "./ui.tsx";
 
 const TZ = "Europe/Kyiv";
 /** The hub reports every 30 s: two missed minutes is «мовчить». */
@@ -884,6 +884,8 @@ function Chats({ building, onChange }: { building: MyBuilding; onChange: (me: Me
   const [open, setOpen] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // A tick shows its new state at once; the answer of the server settles it.
+  const [pending, setPending] = useState<{ key: string; tick: Tick; on: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { chats, groupLink, channelLink } = building;
   if (chats.length === 0 && !groupLink && !channelLink) return null;
@@ -899,8 +901,26 @@ function Chats({ building, onChange }: { building: MyBuilding; onChange: (me: Me
       setError(failure);
     } finally {
       setBusy(false);
+      setPending(null);
     }
   };
+  const tick = (chat: OwnedChat, which: Tick, on: boolean) => {
+    if (busy) return;
+    setPending({ key: `${chat.chatId}:${chat.threadId}`, tick: which, on });
+    void act(
+      () =>
+        which === "notify"
+          ? api.setChatNotify(chat.chatId, chat.threadId, on)
+          : api.setChatClean(chat.chatId, chat.threadId, on),
+      "Не вдалося змінити.",
+    );
+  };
+  const ticked = (chat: OwnedChat, which: Tick) =>
+    pending?.key === `${chat.chatId}:${chat.threadId}` && pending.tick === which
+      ? pending.on
+      : which === "notify"
+        ? chat.notify
+        : chat.feed;
 
   return (
     <section className="mine-group" aria-labelledby="manage-chats">
@@ -946,17 +966,6 @@ function Chats({ building, onChange }: { building: MyBuilding; onChange: (me: Me
               </button>
               {expanded && (
                 <div className="mine-more" id={more}>
-                  {chat.bot === "no-delete" && (
-                    <p className="warn-line">
-                      Щоб стрічка працювала, зробіть бота адміністратором групи з правом «Видаляти
-                      повідомлення».
-                    </p>
-                  )}
-                  {chat.bot === "no-post" && (
-                    <p className="warn-line">
-                      Бот не може публікувати: дайте йому в каналі право «Публікувати повідомлення».
-                    </p>
-                  )}
                   {chat.fixed ? (
                     <p className="muted hub-note">Налаштовано на сервері: змінюється там.</p>
                   ) : confirm === key ? (
@@ -985,31 +994,53 @@ function Chats({ building, onChange }: { building: MyBuilding; onChange: (me: Me
                       </div>
                     </div>
                   ) : (
-                    <div className="hub-actions">
-                      {chat.kind === "group" && (
+                    <>
+                      <div className="chat-ticks">
+                        <div>
+                          <Check
+                            checked={ticked(chat, "notify")}
+                            onChange={(on) => tick(chat, "notify", on)}
+                          >
+                            Надсилати сповіщення
+                          </Check>
+                          {chat.bot === "no-post" && (
+                            <p className="warn-line">
+                              Бот не може публікувати: дайте йому в каналі право «Публікувати
+                              повідомлення».
+                            </p>
+                          )}
+                        </div>
+                        {chat.kind === "group" && (
+                          <div>
+                            <Check
+                              checked={ticked(chat, "clean")}
+                              describedBy={`${more}-clean`}
+                              onChange={(on) => tick(chat, "clean", on)}
+                            >
+                              Видаляти повідомлення не адмінів
+                            </Check>
+                            <p className="check-about" id={`${more}-clean`}>
+                              І всі команди, навіть адмінів: лишаються пости адмінів і сповіщення.
+                            </p>
+                            {chat.bot === "no-delete" && (
+                              <p className="warn-line">
+                                Зробіть бота адміністратором групи з правом «Видаляти повідомлення».
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <div className="hub-actions">
                         <button
                           className="button"
+                          data-kind="quiet"
                           type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void act(
-                              () => api.setChatFeed(chat.chatId, chat.threadId, !chat.feed),
-                              "Не вдалося змінити.",
-                            )
-                          }
+                          onClick={() => setConfirm(key)}
                         >
-                          {chat.feed ? "Дозволити писати всім" : "Зробити стрічкою"}
+                          Прибрати бота
                         </button>
-                      )}
-                      <button
-                        className="button"
-                        data-kind="quiet"
-                        type="button"
-                        onClick={() => setConfirm(key)}
-                      >
-                        Прибрати бота
-                      </button>
-                    </div>
+                      </div>
+                    </>
                   )}
                 </div>
               )}
@@ -1060,6 +1091,9 @@ function Chats({ building, onChange }: { building: MyBuilding; onChange: (me: Me
   );
 }
 
+/** A chat's tick in «Мої будинки». */
+type Tick = "notify" | "clean";
+
 /** The router's signal at the hub, dBm: below this the hub drops off Wi-Fi now and then. */
 const WIFI_WEAK = -75;
 const WIFI_GOOD = -65;
@@ -1081,7 +1115,9 @@ function chatName(chat: OwnedChat): string {
   return chat.threadId ? `${name} · тема ${chat.threadId}` : name;
 }
 
+/** «Зі сповіщеннями · пишуть усі»: the chat's ticks at a glance. */
 function chatLine(chat: OwnedChat): string {
-  if (chat.kind === "channel") return "Канал · бот публікує сповіщення";
-  return chat.feed ? "Стрічка · пишуть лише адміни" : "Група · пишуть усі";
+  const notices = chat.notify ? "Зі сповіщеннями" : "Без сповіщень";
+  if (chat.kind === "channel") return `Канал · ${notices.toLowerCase()}`;
+  return `${notices} · ${chat.feed ? "пишуть лише адміни" : "пишуть усі"}`;
 }

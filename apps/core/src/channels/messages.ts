@@ -144,7 +144,8 @@ export function statusText(options: {
   return `❔ Стан світла поки невідомий: датчик ще не відповів.\n${options.plan?.outage ?? noSchedule}`;
 }
 
-export function startText(site: SiteConfig): string {
+/** The bot's help (`group`: in a group or a channel, where /sub is not a group's switch). */
+export function startText(site: SiteConfig, group = false): string {
   return [
     `👋 Бот моніторингу живлення ${escapeHtml(site.name)} з ${scheduleLink({ tz: site.tz, linkUrl: site.linkUrl }, "графіками")} відключень YASNO.`,
     `Група: ${escapeHtml(site.yasno.group)}`,
@@ -152,7 +153,9 @@ export function startText(site: SiteConfig): string {
     "/status — чи є світло зараз",
     "/today — графік на сьогодні",
     "/tomorrow — графік на завтра",
-    "/sub — підписатись або відписатись від сповіщень",
+    group
+      ? "/sub — особисті сповіщення, в особистому чаті з ботом"
+      : "/sub — підписатись або відписатись від сповіщень",
   ].join("\n");
 }
 
@@ -162,19 +165,18 @@ export function subscribeText(subscribed: boolean): string {
     : "🔕 Ви відписались від сповіщень.\nЩе раз /sub — щоб підписатись знову.";
 }
 
-/** /feed notice in the topic itself; the bot deletes it a few seconds later. */
-export function feedText(on: boolean): string {
-  return on
-    ? "🔔 Сюди приходитимуть сповіщення про світло.\n🔇 Писати тут можуть лише адміністратори, інші повідомлення бот видалятиме."
-    : "🔕 Сповіщення сюди більше не приходитимуть, писати тут знову можуть усі.";
-}
+/** Where a group's or a channel's notices are set: its building's owner, in the Mini App. */
+const CHAT_SETTINGS = "застосунок → «Мої будинки» → «Чати й канали»";
 
-export const FEED_USAGE_TEXT =
-  "/feed у треді чи групі — підписати його на сповіщення й дозволити писати там лише адмінам; /feed off — вимкнути. Команда й відповідь бота зникнуть за кілька секунд.";
+/** /sub in a group or a channel: it is a person's own switch. */
+export const SUB_PRIVATE_ONLY_TEXT = `🔔 /sub працює лише в особистому чаті з ботом — напишіть мені напряму. Сповіщення в цьому чаті вмикає й вимикає власник будинку: ${CHAT_SETTINGS}.`;
 
-/** After /start <building>: this chat follows the building. */
-export function followText(site: SiteConfig): string {
-  return `✅ Сюди приходитимуть сповіщення про світло в «${escapeHtml(site.name)}». /sub — вимкнути.`;
+/** After /start <building>: this chat follows the building (`group`: a group or a channel). */
+export function followText(site: SiteConfig, group = false): string {
+  const first = `✅ Сюди приходитимуть сповіщення про світло в «${escapeHtml(site.name)}».`;
+  return group
+    ? `${first} Вимкнути їх або прибирати тут повідомлення не адмінів може власник будинку: ${CHAT_SETTINGS}.`
+    : `${first} /sub — вимкнути.`;
 }
 
 const PICK_ABOUT = "👋 Бот показує, чи є світло у вашому будинку, і графіки відключень.";

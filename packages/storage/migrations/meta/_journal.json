@@ -85,6 +85,13 @@
       "when": 1795812951476,
       "tag": "0011_address_maintenance",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796747586656,
+      "tag": "0012_chat_notify",
+      "breakpoints": true
     }
   ]
 }

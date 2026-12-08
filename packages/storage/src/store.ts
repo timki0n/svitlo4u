@@ -1090,21 +1090,23 @@ export function createStore(db: Db) {
           .where(eq(telegramSubscribers.siteId, siteId))
           .all();
       },
-      /** /feed: subscribe the topic and make it read-only for everyone but its admins. */
-      feed(siteId: string, chatId: number, threadId = 0, now = Date.now()): void {
-        db.insert(telegramSubscribers)
-          .values({ siteId, chatId, threadId, readOnly: true, createdAt: now })
-          .onConflictDoUpdate({
-            target: [
-              telegramSubscribers.siteId,
-              telegramSubscribers.chatId,
-              telegramSubscribers.threadId,
-            ],
-            set: { readOnly: true },
-          })
-          .run();
+      /** A followed chat (topic) gets the building's notices or not; false when it follows nothing. */
+      setNotify(siteId: string, chatId: number, threadId: number, notify: boolean): boolean {
+        return (
+          db
+            .update(telegramSubscribers)
+            .set({ notify })
+            .where(
+              and(
+                eq(telegramSubscribers.siteId, siteId),
+                eq(telegramSubscribers.chatId, chatId),
+                eq(telegramSubscribers.threadId, threadId),
+              ),
+            )
+            .run().changes > 0
+        );
       },
-      /** A followed chat (topic) becomes a feed, or writable again; false when it follows nothing. */
+      /** A followed chat (topic) becomes clean, or open again; false when it follows nothing. */
       setReadOnly(siteId: string, chatId: number, threadId: number, readOnly: boolean): boolean {
         return (
           db
@@ -1171,14 +1173,15 @@ export function createStore(db: Db) {
           store.telegram.subscribe(siteId, chatId, threadId, now);
         });
       },
-      /** A group became a supergroup: its chat id changed. */
+      /** A group became a supergroup: its chat id changed, its ticks stay. */
       move(siteId: string, fromChatId: number, toChatId: number, now = Date.now()): void {
         db.transaction(() => {
           for (const row of store.telegram.list(siteId)) {
             if (row.chatId !== fromChatId) continue;
             store.telegram.unsubscribe(siteId, row.chatId, row.threadId);
             store.telegram.subscribe(siteId, toChatId, row.threadId, now);
-            if (row.readOnly) store.telegram.feed(siteId, toChatId, row.threadId, now);
+            store.telegram.setReadOnly(siteId, toChatId, row.threadId, row.readOnly);
+            store.telegram.setNotify(siteId, toChatId, row.threadId, row.notify);
           }
         });
       },

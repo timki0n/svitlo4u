@@ -6,7 +6,10 @@
  *   POST /api/v1/me/hubs/:hubId/name  {name}   rename the building of my hub
  *   POST /api/v1/me/hubs/:hubId/release        let the hub go: the next scan of its sticker takes it
  *   POST /api/v1/me/favorites  {siteId}       keep a building at hand (★); DELETE …/:siteId: drop it
- *   POST /api/v1/me/chats/:chatId/feed   {threadId, on}  a chat of my building: a feed or not
+ *   POST /api/v1/me/chats/:chatId/feed   {threadId, on}  a chat of my building: clean or not (the
+ *                                                        bot deletes all but its admins' messages
+ *                                                        and every command)
+ *   POST /api/v1/me/chats/:chatId/notify {threadId, on}  the building's notices go there or not
  *   POST /api/v1/me/chats/:chatId/remove {threadId}      stop the notices there; the bot leaves
  *                                                        when nothing else is followed there
  *   PUT  /api/v1/me/buildings/:siteId/address {street, house, streetName, houseName}
@@ -194,6 +197,17 @@ export function registerMe(app: FastifyInstance, deps: MeDeps): void {
     if (!chat) return reply;
     if (!on.success) return fail(reply, 400, "invalid_request");
     deps.store.telegram.setReadOnly(chat.siteId, chat.chatId, chat.threadId, on.data.on);
+    return me(user);
+  });
+
+  app.post("/api/v1/me/chats/:chatId/notify", async (request, reply) => {
+    const user = signedIn(request, reply);
+    if (!user) return reply;
+    const on = FeedBody.safeParse(request.body);
+    const chat = ownChat(user, request, reply, RemoveBody);
+    if (!chat) return reply;
+    if (!on.success) return fail(reply, 400, "invalid_request");
+    deps.store.telegram.setNotify(chat.siteId, chat.chatId, chat.threadId, on.data.on);
     return me(user);
   });
 

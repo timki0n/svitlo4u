@@ -285,15 +285,23 @@ describe("voltage, heartbeat, outbox, reminders, subscribers", () => {
     expect(store.telegram.subscribe(SITE, 123)).toBe(false);
     expect(store.telegram.unsubscribe(SITE, 123)).toBe(true);
 
-    // /feed: a read-only topic; /sub alone never makes one, and unsubscribing ends it.
+    // A topic's two ticks: clean (deletes all but its admins') and the notices; a following
+    // starts open, with the notices on.
     store.telegram.subscribe(SITE, -100, 5);
     expect(store.telegram.isReadOnly(SITE, -100, 5)).toBe(false);
-    store.telegram.feed(SITE, -100, 5);
-    store.telegram.feed(SITE, -100, 5);
+    expect(store.telegram.list(SITE)).toMatchObject([{ chatId: -100, threadId: 5, notify: true }]);
+    expect(store.telegram.setReadOnly(SITE, -100, 5, true)).toBe(true);
+    expect(store.telegram.setNotify(SITE, -100, 5, false)).toBe(true);
     expect(store.telegram.isReadOnly(SITE, -100, 5)).toBe(true);
     expect(store.telegram.isReadOnly(SITE, -100, 0)).toBe(false);
+    // Nothing followed there: nothing to tick.
+    expect(store.telegram.setReadOnly(SITE, -100, 0, true)).toBe(false);
+    expect(store.telegram.setNotify(SITE, -100, 0, false)).toBe(false);
+    // A group became a supergroup: its ticks go with it.
     store.telegram.move(SITE, -100, -200);
     expect(store.telegram.isReadOnly(SITE, -200, 5)).toBe(true);
+    expect(store.telegram.list(SITE)).toMatchObject([{ chatId: -200, threadId: 5, notify: false }]);
+    // Unfollowed: the ticks go too.
     expect(store.telegram.toggle(SITE, -200, 5)).toBe(false);
     expect(store.telegram.isReadOnly(SITE, -200, 5)).toBe(false);
   });
