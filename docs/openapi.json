@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "svitlo4u API",
-    "version": "1.8.0",
+    "version": "1.9.0",
     "description": "Power state, outage schedules and analytics. Instants are Unix ms, dates are local YYYY-MM-DD in the site's time zone, durations are ms. Responses are not cached."
   },
   "servers": [
@@ -3471,6 +3471,631 @@
                   },
                   "required": [
                     "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests (see Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sites/{siteId}/wrapped": {
+      "get": {
+        "operationId": "wrapped",
+        "tags": [
+          "analytics"
+        ],
+        "summary": "«Світловий рік»: the building's last 365 days in numbers, for its year's story",
+        "description": "Up to yesterday, counted once a day; a building watched for less than a year starts from the day after its first record. Fewer than 60 days: `ready` false and `year` null.",
+        "parameters": [
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Site id, e.g. 4u",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]*$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "siteId": {
+                      "type": "string"
+                    },
+                    "votes": {
+                      "type": "object",
+                      "properties": {
+                        "light": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "description": "Answer → how many chose it"
+                        },
+                        "month": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "description": "Answer → how many chose it"
+                        },
+                        "hour": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "description": "Answer → how many chose it"
+                        },
+                        "rescue": {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "description": "Answer → how many chose it"
+                        }
+                      },
+                      "required": [
+                        "light",
+                        "month",
+                        "hour",
+                        "rescue"
+                      ],
+                      "additionalProperties": false,
+                      "description": "Answers to the story's questions (anonymous, one per reader): light — the share of the year with light: the guess below the truth (lower2, lower), right, above it (higher, higher2); month — the brightest month: its key; hour — when the light came back most often: night | morning | day | evening; rescue — what helped through the outages: powerbank | station | candles | cafe. Voted with POST /api/v1/sites/{siteId}/wrapped/votes {question, choice, voter}"
+                    },
+                    "ready": {
+                      "type": "boolean",
+                      "description": "false: the building has been watched for less than 60 days, no story yet"
+                    },
+                    "year": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "from": {
+                              "type": "string",
+                              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                              "description": "First day"
+                            },
+                            "to": {
+                              "type": "string",
+                              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                              "description": "Last day, inclusive (yesterday)"
+                            },
+                            "days": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
+                            },
+                            "range": {
+                              "type": "object",
+                              "properties": {
+                                "start": {
+                                  "type": "number",
+                                  "description": "Unix time, ms"
+                                },
+                                "end": {
+                                  "type": "number",
+                                  "description": "Unix time, ms"
+                                }
+                              },
+                              "required": [
+                                "start",
+                                "end"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "onMs": {
+                              "type": "number",
+                              "description": "Duration, ms"
+                            },
+                            "offMs": {
+                              "type": "number",
+                              "description": "Duration, ms"
+                            },
+                            "onShare": {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            },
+                            "outages": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991,
+                              "description": "Outages that began inside the range"
+                            },
+                            "returns": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991,
+                              "description": "Times the light came back inside the range"
+                            },
+                            "lightDays": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991,
+                              "description": "Days without a minute of outage"
+                            },
+                            "dayLight": {
+                              "type": "array",
+                              "items": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1
+                              },
+                              "description": "Every day in order: its share with light, rounded down to hundredths"
+                            },
+                            "months": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "key": {
+                                    "type": "string",
+                                    "description": "2026-09"
+                                  },
+                                  "days": {
+                                    "type": "integer",
+                                    "minimum": -9007199254740991,
+                                    "maximum": 9007199254740991,
+                                    "description": "Its days inside the range"
+                                  },
+                                  "onShare": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1
+                                  },
+                                  "offMs": {
+                                    "type": "number",
+                                    "description": "Duration, ms"
+                                  }
+                                },
+                                "required": [
+                                  "key",
+                                  "days",
+                                  "onShare",
+                                  "offMs"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "brightestMonth": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "key": {
+                                      "type": "string",
+                                      "description": "2026-09"
+                                    },
+                                    "days": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991,
+                                      "description": "Its days inside the range"
+                                    },
+                                    "onShare": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "offMs": {
+                                      "type": "number",
+                                      "description": "Duration, ms"
+                                    }
+                                  },
+                                  "required": [
+                                    "key",
+                                    "days",
+                                    "onShare",
+                                    "offMs"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "The month with the most light, of those with at least 20 days in the range"
+                            },
+                            "brightSeason": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "from": {
+                                      "type": "string"
+                                    },
+                                    "to": {
+                                      "type": "string"
+                                    },
+                                    "months": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "onShare": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    }
+                                  },
+                                  "required": [
+                                    "from",
+                                    "to",
+                                    "months",
+                                    "onShare"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "The longest run of three or more such months with at least 97 % light"
+                            },
+                            "longestLight": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "start": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "end": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "ms": {
+                                      "type": "number",
+                                      "description": "Duration, ms"
+                                    }
+                                  },
+                                  "required": [
+                                    "start",
+                                    "end",
+                                    "ms"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "longestOutage": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "start": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "end": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "ms": {
+                                      "type": "number",
+                                      "description": "Duration, ms"
+                                    }
+                                  },
+                                  "required": [
+                                    "start",
+                                    "end",
+                                    "ms"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "Of the outages that began inside the range"
+                            },
+                            "shortestOutage": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "start": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "end": {
+                                      "type": "number",
+                                      "description": "Unix time, ms"
+                                    },
+                                    "ms": {
+                                      "type": "number",
+                                      "description": "Duration, ms"
+                                    }
+                                  },
+                                  "required": [
+                                    "start",
+                                    "end",
+                                    "ms"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "Of the finished ones that began inside"
+                            },
+                            "quickOutages": {
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991,
+                              "description": "Finished outages shorter than 30 minutes"
+                            },
+                            "weekdays": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "offMs": {
+                                    "type": "number",
+                                    "description": "Duration, ms"
+                                  },
+                                  "totalMs": {
+                                    "type": "number",
+                                    "description": "Duration, ms"
+                                  }
+                                },
+                                "required": [
+                                  "offMs",
+                                  "totalMs"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "description": "Monday…Sunday"
+                            },
+                            "quietestWeekday": {
+                              "anyOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "0 = Monday"
+                            },
+                            "busiestWeekday": {
+                              "anyOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "offHours": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": -9007199254740991,
+                                "maximum": 9007199254740991
+                              },
+                              "description": "Outages that began at each local hour 0…23"
+                            },
+                            "returnHours": {
+                              "type": "array",
+                              "items": {
+                                "type": "integer",
+                                "minimum": -9007199254740991,
+                                "maximum": 9007199254740991
+                              },
+                              "description": "Returns of the light at each local hour"
+                            },
+                            "offPeakHour": {
+                              "anyOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "First hour of the two-hour window when outages began most often"
+                            },
+                            "returnPeakHour": {
+                              "anyOf": [
+                                {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "First hour of the two-hour window when the light came back most often"
+                            },
+                            "plan": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "windows": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "asPlanned": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "returnedEarly": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "returnedLate": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "noOutage": {
+                                      "type": "integer",
+                                      "minimum": -9007199254740991,
+                                      "maximum": 9007199254740991
+                                    },
+                                    "averageEarlyMs": {
+                                      "anyOf": [
+                                        {
+                                          "type": "number",
+                                          "description": "Duration, ms"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "windows",
+                                    "asPlanned",
+                                    "returnedEarly",
+                                    "returnedLate",
+                                    "noOutage",
+                                    "averageEarlyMs"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "description": "How the planned windows went (null: no schedule)"
+                            }
+                          },
+                          "required": [
+                            "from",
+                            "to",
+                            "days",
+                            "range",
+                            "onMs",
+                            "offMs",
+                            "onShare",
+                            "outages",
+                            "returns",
+                            "lightDays",
+                            "dayLight",
+                            "months",
+                            "brightestMonth",
+                            "brightSeason",
+                            "longestLight",
+                            "longestOutage",
+                            "shortestOutage",
+                            "quickOutages",
+                            "weekdays",
+                            "quietestWeekday",
+                            "busiestWeekday",
+                            "offHours",
+                            "returnHours",
+                            "offPeakHour",
+                            "returnPeakHour",
+                            "plan"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "siteId",
+                    "votes",
+                    "ready",
+                    "year"
                   ],
                   "additionalProperties": false
                 }

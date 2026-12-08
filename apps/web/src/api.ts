@@ -23,6 +23,14 @@ export type PlanVsFact = ResponseOf<"planVsFact">;
 export type VoltageStats = ResponseOf<"voltage">;
 export type ScheduleChanges = ResponseOf<"scheduleChanges">;
 export type Weather = ResponseOf<"weather">;
+export type Wrapped = ResponseOf<"wrapped">;
+/** «Світловий рік»: a building's last 365 days in numbers. */
+export type LightYear = NonNullable<Wrapped["year"]>;
+/** The pictures of a building's year (the core renders them): a story, a link preview. */
+export type WrappedFormat = "story" | "og";
+/** Answers to the story's questions: question → answer → how many chose it. */
+export type WrappedVotes = Wrapped["votes"];
+export type WrappedQuestion = keyof WrappedVotes;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -124,6 +132,17 @@ export const api = {
   scheduleChanges: (id: string, from: string, to: string, signal?: AbortSignal) =>
     get<ScheduleChanges>(`${site(id)}/analytics/schedule-changes?${range(from, to)}`, signal),
   eventsUrl: (id: string) => `${site(id)}/events`,
+  // «Світловий рік»: the year's numbers, its page and its pictures
+  wrapped: (id: string, signal?: AbortSignal) => get<Wrapped>(`${site(id)}/wrapped`, signal),
+  wrappedPage: (id: string) => `/${encodeURIComponent(id)}/wrapped`,
+  wrappedImage: (id: string, format: WrappedFormat) =>
+    `/${encodeURIComponent(id)}/wrapped/${format}.png`,
+  // an answer to one of its questions (anonymous: `voter` is a random id this browser keeps)
+  vote: (id: string, question: WrappedQuestion, choice: string, voter: string) =>
+    post<{ question: WrappedQuestion; votes: Record<string, number> }>(
+      `${site(id)}/wrapped/votes`,
+      { question, choice, voter },
+    ),
   // the Mini App: my building, «Мої будинки»
   me: () => signed<Me>("GET", "/api/v1/me"),
   setMySite: (siteId: string) => signed<Me>("PUT", "/api/v1/me/site", { siteId }),

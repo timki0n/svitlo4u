@@ -406,6 +406,40 @@ describe("API v1", () => {
     expect(summary).toMatchObject({ outages: 3, offMs: (220 + 210 + 245) * 60_000 });
   });
 
+  it("«Світловий рік»: no story while the building is watched for less than 60 days", async () => {
+    const c = await start();
+    seed(c);
+    expect((await get(c, "/api/v1/sites/4u/wrapped")).body).toEqual({
+      siteId: "4u",
+      votes: { light: {}, month: {}, hour: {}, rescue: {} },
+      ready: false,
+      year: null,
+    });
+    expect((await get(c, "/api/v1/sites/nope/wrapped")).status).toBe(404);
+  });
+
+  it("«Світловий рік»: from the day after the first record up to yesterday", async () => {
+    const c = await start();
+    seed(c);
+    outage(c, at("2026-03-01", "10:00"), at("2026-03-01", "12:00"));
+    const { status, body } = await get(c, "/api/v1/sites/4u/wrapped");
+    expect(status).toBe(200);
+    expect(body.ready).toBe(true);
+    // Today's outage waits for tomorrow; the false alarm never counts.
+    expect(body.year).toMatchObject({
+      from: "2026-03-02",
+      to: "2026-11-09",
+      days: 253,
+      outages: 2,
+      returns: 2,
+      lightDays: 251,
+      offMs: (220 + 210) * 60_000,
+    });
+    expect(body.year.dayLight).toHaveLength(253);
+    // Nov 9: the light came back half an hour before the planned 24:00.
+    expect(body.year.plan).toMatchObject({ windows: 4, asPlanned: 1, returnedEarly: 1 });
+  });
+
   it("daily buckets, heatmap, plan vs fact, voltage and schedule changes", async () => {
     const c = await start();
     seed(c);

@@ -10,7 +10,7 @@ import { SCHEDULE_STATUSES } from "@svitlo/domain";
 import { z } from "zod";
 
 /** Contract version: bump the major for breaking changes (new paths under /api/v2). */
-export const API_VERSION = "1.8.0";
+export const API_VERSION = "1.9.0";
 
 const ms = z.number().describe("Unix time, ms");
 const duration = z.number().describe("Duration, ms");
@@ -389,6 +389,92 @@ export const ScheduleChanges = z.object({
   }),
 });
 
+const stretch = z.object({ start: ms, end: ms, ms: duration });
+const lightMonth = z.object({
+  key: z.string().describe("2026-09"),
+  days: z.number().int().describe("Its days inside the range"),
+  onShare: share,
+  offMs: duration,
+});
+
+const tally = z.record(z.string(), z.number().int()).describe("Answer → how many chose it");
+
+export const Wrapped = z.object({
+  siteId: z.string(),
+  votes: z
+    .object({ light: tally, month: tally, hour: tally, rescue: tally })
+    .describe(
+      "Answers to the story's questions (anonymous, one per reader): light — the share of the year " +
+        "with light: the guess below the truth (lower2, lower), right, above it (higher, higher2); month — the brightest month: its key; " +
+        "hour — when the light came back most often: night | morning | day | evening; rescue — " +
+        "what helped through the outages: powerbank | station | candles | cafe. Voted with POST " +
+        "/api/v1/sites/{siteId}/wrapped/votes {question, choice, voter}",
+    ),
+  ready: z
+    .boolean()
+    .describe("false: the building has been watched for less than 60 days, no story yet"),
+  year: z
+    .object({
+      from: localDate.describe("First day"),
+      to: localDate.describe("Last day, inclusive (yesterday)"),
+      days: z.number().int(),
+      range: interval,
+      onMs: duration,
+      offMs: duration,
+      onShare: share,
+      outages: z.number().int().describe("Outages that began inside the range"),
+      returns: z.number().int().describe("Times the light came back inside the range"),
+      lightDays: z.number().int().describe("Days without a minute of outage"),
+      dayLight: z
+        .array(share)
+        .describe("Every day in order: its share with light, rounded down to hundredths"),
+      months: z.array(lightMonth),
+      brightestMonth: lightMonth
+        .nullable()
+        .describe("The month with the most light, of those with at least 20 days in the range"),
+      brightSeason: z
+        .object({
+          from: z.string(),
+          to: z.string(),
+          months: z.number().int(),
+          onShare: share,
+        })
+        .nullable()
+        .describe("The longest run of three or more such months with at least 97 % light"),
+      longestLight: stretch.nullable(),
+      longestOutage: stretch.nullable().describe("Of the outages that began inside the range"),
+      shortestOutage: stretch.nullable().describe("Of the finished ones that began inside"),
+      quickOutages: z.number().int().describe("Finished outages shorter than 30 minutes"),
+      weekdays: z.array(z.object({ offMs: duration, totalMs: duration })).describe("Monday…Sunday"),
+      quietestWeekday: z.number().int().nullable().describe("0 = Monday"),
+      busiestWeekday: z.number().int().nullable(),
+      offHours: z.array(z.number().int()).describe("Outages that began at each local hour 0…23"),
+      returnHours: z.array(z.number().int()).describe("Returns of the light at each local hour"),
+      offPeakHour: z
+        .number()
+        .int()
+        .nullable()
+        .describe("First hour of the two-hour window when outages began most often"),
+      returnPeakHour: z
+        .number()
+        .int()
+        .nullable()
+        .describe("First hour of the two-hour window when the light came back most often"),
+      plan: z
+        .object({
+          windows: z.number().int(),
+          asPlanned: z.number().int(),
+          returnedEarly: z.number().int(),
+          returnedLate: z.number().int(),
+          noOutage: z.number().int(),
+          averageEarlyMs: duration.nullable(),
+        })
+        .nullable()
+        .describe("How the planned windows went (null: no schedule)"),
+    })
+    .nullable(),
+});
+
 // ─── routes ────────────────────────────────────────────────────────────────────────────────
 
 export type RouteContract = {
@@ -547,6 +633,17 @@ export const routes = {
     params: SiteParams,
     query: RangeQuery,
     response: ScheduleChanges,
+  },
+  wrapped: {
+    method: "GET",
+    path: "/api/v1/sites/{siteId}/wrapped",
+    summary: "«Світловий рік»: the building's last 365 days in numbers, for its year's story",
+    description:
+      "Up to yesterday, counted once a day; a building watched for less than a year starts from " +
+      "the day after its first record. Fewer than 60 days: `ready` false and `year` null.",
+    tag: "analytics",
+    params: SiteParams,
+    response: Wrapped,
   },
   weather: {
     method: "GET",

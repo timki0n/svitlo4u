@@ -13,7 +13,11 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     server: {
       port: 5173,
-      proxy: { "/api": { target: api, changeOrigin: true } },
+      proxy: {
+        "/api": { target: api, changeOrigin: true },
+        // the share pictures of «Світловий рік»: the core draws them
+        "^/[a-z0-9][a-z0-9-]*/wrapped/(story|og)[.]png$": { target: api, changeOrigin: true },
+      },
     },
     build: {
       target: "es2022",

@@ -111,6 +111,25 @@ export const telegramChats = sqliteTable("telegram_chats", {
 });
 
 /**
+ * Answers to the questions of «Світловий рік» (guess the year's numbers, the neighbours' poll):
+ * anonymous — a random id the browser keeps — one per question each, only ever counted.
+ */
+export const wrappedVotes = sqliteTable(
+  "wrapped_votes",
+  {
+    siteId: text("site_id")
+      .notNull()
+      .references(() => sites.id),
+    /** light | month | hour | rescue */
+    question: text("question").notNull(),
+    voter: text("voter").notNull(),
+    choice: text("choice").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.siteId, t.question, t.voter] })],
+);
+
+/**
  * Addresses of buildings, as YASNO knows them (its street and house ids): the address search finds
  * a public building by one; an owner's building keeps the address it was created with.
  */

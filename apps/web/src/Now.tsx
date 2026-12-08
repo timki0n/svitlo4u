@@ -1,4 +1,5 @@
-import type { State } from "./api.ts";
+import { useEffect, useState } from "react";
+import { api, type LightYear, type State } from "./api.ts";
 import { Building } from "./Building.tsx";
 import { addDays, duration, hhmm, shortDate, zoned } from "./format.ts";
 import type { Live } from "./live.ts";
@@ -113,7 +114,33 @@ export function NowScreen({ live }: { live: Live }) {
       )}
 
       {today && <DayCard live={live} />}
+      <YearTeaser siteId={site.id} />
     </main>
+  );
+}
+
+/** The way into «Світловий рік» once the building has one (60 days watched). */
+function YearTeaser({ siteId }: { siteId: string }) {
+  const [year, setYear] = useState<LightYear | null>(null);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setYear(null);
+    api
+      .wrapped(siteId, ctrl.signal)
+      .then((wrapped) => setYear(wrapped.year))
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [siteId]);
+  if (!year) return null;
+  return (
+    <a className="year-teaser" href={api.wrappedPage(siteId)}>
+      <span className="year-teaser-mark" aria-hidden="true" />
+      <span className="year-teaser-text">
+        <b>Світловий рік</b>
+        <span>{Math.floor(year.onShare * 100)}% часу зі світлом. Подивіться, яким він був</span>
+      </span>
+      <Icon name="chevron" color="var(--muted)" />
+    </a>
   );
 }
 

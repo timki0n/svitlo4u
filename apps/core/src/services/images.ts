@@ -1,7 +1,8 @@
 /**
- * Pictures of the schedule for Telegram. A headless Chromium in its own container (reached over
- * CDP) opens the web app's #/render page — served by this core, so the picture always looks like
- * the site — and screenshots the card. One picture at a time; a failure means "send text only".
+ * Pictures of the schedule for Telegram, and the share pictures of «Світловий рік». A headless
+ * Chromium in its own container (reached over CDP) opens the web app's #/render page — served by
+ * this core, so the picture always looks like the site — and screenshots the card. One picture at
+ * a time; a failure means "send text only" (no picture to share).
  */
 import { lookup } from "node:dns/promises";
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -10,10 +11,14 @@ import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
 
 export type RenderDay = "today" | "tomorrow";
+/** «Світловий рік» as a story (1080×1920) or a link preview (1200×630). */
+export type CardFormat = "story" | "og";
 
 export type ScheduleImages = {
   /** A PNG of the day's schedule card, or null: nothing to draw (no schedule) or it failed. */
   render(siteId: string, day: RenderDay): Promise<string | null>;
+  /** A PNG of the year's share picture, or null: no year to draw (too little history) or it failed. */
+  wrapped?(siteId: string, format: CardFormat): Promise<string | null>;
 };
 
 export type ChromiumImagesConfig = {
@@ -32,6 +37,22 @@ export type ChromiumImagesConfig = {
 /** CSS width of the card; ×3 pixels so text stays sharp after Telegram's scaling. */
 const WIDTH = 420;
 const SCALE = 3;
+/** The share pictures: their CSS size and pixel scale. */
+const CARDS: Record<CardFormat, { width: number; height: number; scale: number }> = {
+  story: { width: 360, height: 640, scale: 3 },
+  og: { width: 600, height: 315, scale: 2 },
+};
+
+type Shot = {
+  /** The web app's #/render route. */
+  hash: string;
+  viewport: { width: number; height: number };
+  scale: number;
+  /** The start of the file's name. */
+  name: string;
+  /** What failed, for the log. */
+  what: string;
+};
 
 export class ChromiumScheduleImages implements ScheduleImages {
   private readonly config: ChromiumImagesConfig;
@@ -42,12 +63,33 @@ export class ChromiumScheduleImages implements ScheduleImages {
   }
 
   render(siteId: string, day: RenderDay): Promise<string | null> {
-    const run = this.queue.then(() => this.renderNow(siteId, day));
+    return this.enqueue({
+      hash: `#/render/${encodeURIComponent(siteId)}/${day}`,
+      viewport: { width: WIDTH, height: 900 },
+      scale: SCALE,
+      name: `${siteId}-${day}`,
+      what: "schedule picture failed",
+    });
+  }
+
+  wrapped(siteId: string, format: CardFormat): Promise<string | null> {
+    const card = CARDS[format];
+    return this.enqueue({
+      hash: `#/render/wrapped/${encodeURIComponent(siteId)}/${format}`,
+      viewport: { width: card.width, height: card.height },
+      scale: card.scale,
+      name: `${siteId}-wrapped-${format}`,
+      what: "year picture failed",
+    });
+  }
+
+  private enqueue(shot: Shot): Promise<string | null> {
+    const run = this.queue.then(() => this.shoot(shot));
     this.queue = run.catch(() => {});
     return run;
   }
 
-  private async renderNow(siteId: string, day: RenderDay): Promise<string | null> {
+  private async shoot(shot: Shot): Promise<string | null> {
     const timeout = this.config.timeoutMs ?? 15_000;
     const deadline = Date.now() + timeout;
     const left = () => Math.max(1000, deadline - Date.now());
@@ -57,25 +99,23 @@ export class ChromiumScheduleImages implements ScheduleImages {
         timeout: left(),
       });
       const context = await browser.newContext({
-        viewport: { width: WIDTH, height: 900 },
-        deviceScaleFactor: SCALE,
+        viewport: shot.viewport,
+        deviceScaleFactor: shot.scale,
       });
       try {
         const page = await context.newPage();
         const base = this.config.webUrl.replace(/\/$/, "");
-        await page.goto(`${base}/#/render/${encodeURIComponent(siteId)}/${day}`, {
-          timeout: left(),
-        });
+        await page.goto(`${base}/${shot.hash}`, { timeout: left() });
         const card = page.locator("[data-render][data-ready]");
         await card.waitFor({ timeout: left() });
         if ((await card.getAttribute("data-empty")) !== null) return null;
         const png = await card.screenshot({ type: "png", animations: "disabled", timeout: left() });
-        return this.save(siteId, day, png);
+        return this.save(shot.name, png);
       } finally {
         await context.close().catch(() => {});
       }
     } catch (err) {
-      this.config.log.warn({ err, site: siteId, day }, "schedule picture failed");
+      this.config.log.warn({ err, picture: shot.name }, shot.what);
       return null;
     } finally {
       // Over CDP this only drops the connection; the browser keeps running for the next picture.
@@ -83,7 +123,7 @@ export class ChromiumScheduleImages implements ScheduleImages {
     }
   }
 
-  private save(siteId: string, day: RenderDay, png: Buffer): string {
+  private save(name: string, png: Buffer): string {
     const { dir } = this.config;
     mkdirSync(dir, { recursive: true });
     const keep = this.config.keepMs ?? 2 * 86_400_000;
@@ -95,7 +135,7 @@ export class ChromiumScheduleImages implements ScheduleImages {
         // gone meanwhile
       }
     }
-    const file = join(dir, `${siteId}-${day}-${Date.now()}.png`);
+    const file = join(dir, `${name}-${Date.now()}.png`);
     writeFileSync(file, png);
     return file;
   }

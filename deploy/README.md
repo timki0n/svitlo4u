@@ -155,6 +155,19 @@ pictures are off. To make one by hand:
 docker compose exec core node apps/core/src/cli/render.ts 4u tomorrow /tmp/tomorrow.png
 ```
 
+«Світловий рік» (`svitlo4u.info/<building>/wrapped`) tells a building's last 365 days up to
+yesterday as a story in slides; «Зараз» leads there once the building has been watched for 60
+days. The numbers come from `GET /api/v1/sites/<building>/wrapped`, counted once a day. The page
+is served with link-preview tags (Open Graph: the year's numbers and its picture), so a shared
+link shows the year in any messenger. The same `renderer` draws its share pictures once a day:
+`/<building>/wrapped/story.png` (1080×1920, for stories) and `/<building>/wrapped/og.png`
+(1200×630, the link preview). Without `RENDERER_CDP_URL` the story still works; it is shared as a
+link without a picture. Some slides ask first — the reader guesses a number of the year, or votes
+with the neighbours on what helped them through — and then show how everyone answered (shares only
+from 5 answers). Answers are anonymous: a random id the browser keeps, one answer per question,
+at most 24 an hour from one address (`POST /api/v1/sites/<building>/wrapped/votes`, table
+`wrapped_votes`).
+
 Undelivered messages are retried for 30 minutes (5 s → 3 min backoff) and survive restarts;
 the admin chat hears about chats that reject messages, Yasno failures, zigbee2mqtt going offline
 (or not up 3 minutes after the start, e.g. no MQTT broker), a plug silent for 10 minutes while

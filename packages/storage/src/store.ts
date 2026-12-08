@@ -42,6 +42,7 @@ import {
   telegramSubscribers,
   telegramUsers,
   voltageSamples,
+  wrappedVotes,
 } from "./schema.ts";
 
 export type SiteRow = typeof sites.$inferInsert;
@@ -229,6 +230,38 @@ export function createStore(db: Db) {
           })
           .where(eq(telegramChats.chatId, chat.chatId))
           .run();
+      },
+    },
+
+    /** Answers to the questions of «Світловий рік». */
+    wrappedVotes: {
+      /** Count the answer; a second one of the same voter to the same question does not count. */
+      cast(siteId: string, question: string, voter: string, choice: string, now = Date.now()) {
+        return (
+          db
+            .insert(wrappedVotes)
+            .values({ siteId, question, voter, choice, createdAt: now })
+            .onConflictDoNothing()
+            .run().changes > 0
+        );
+      },
+      /** How many chose what, by question. */
+      tally(siteId: string): Record<string, Record<string, number>> {
+        const rows = db
+          .select({
+            question: wrappedVotes.question,
+            choice: wrappedVotes.choice,
+            count: sql<number>`count(*)`,
+          })
+          .from(wrappedVotes)
+          .where(eq(wrappedVotes.siteId, siteId))
+          .groupBy(wrappedVotes.question, wrappedVotes.choice)
+          .all();
+        const tally: Record<string, Record<string, number>> = {};
+        for (const row of rows) {
+          tally[row.question] = { ...tally[row.question], [row.choice]: row.count };
+        }
+        return tally;
       },
     },
 
@@ -444,6 +477,23 @@ export function createStore(db: Db) {
           )
           .orderBy(asc(powerEvents.at))
           .all();
+      },
+      /** When the building's light was first recorded (an outage or an event); null: never. */
+      firstAt(siteId: string): number | null {
+        const outage =
+          db
+            .select({ t: sql<number | null>`min(${outages.start})` })
+            .from(outages)
+            .where(eq(outages.siteId, siteId))
+            .get()?.t ?? null;
+        const event =
+          db
+            .select({ t: sql<number | null>`min(${powerEvents.at})` })
+            .from(powerEvents)
+            .where(eq(powerEvents.siteId, siteId))
+            .get()?.t ?? null;
+        if (outage === null) return event;
+        return event === null ? outage : Math.min(outage, event);
       },
     },
 

@@ -11,7 +11,7 @@ const IMMUTABLE = "public, max-age=31536000, immutable";
  * The web app talks only to this origin; the support link is a plain navigation. Telegram Web
  * shows it as a Mini App in a frame, so web.telegram.org may embed it.
  */
-const CSP = [
+export const CSP = [
   "default-src 'self'",
   "connect-src 'self'",
   "img-src 'self' data:",
@@ -22,6 +22,14 @@ const CSP = [
   "base-uri 'none'",
   "form-action 'none'",
 ].join("; ");
+
+/** Headers of every page of the web app. */
+export const PAGE_HEADERS = (): Record<string, string> => ({
+  "cache-control": "no-cache",
+  "content-security-policy": CSP,
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "x-content-type-options": "nosniff",
+});
 
 export function buildServer(config: CoreConfig): FastifyInstance {
   const app = Fastify({

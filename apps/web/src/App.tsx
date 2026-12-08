@@ -15,6 +15,11 @@ import { Header, Nav, type Tab } from "./ui.tsx";
 const GameScreen = lazy(() => import("./game/GameScreen.tsx"));
 /** «Віджет на iPhone» carries the widget script's text: also only when opened. */
 const WidgetScreen = lazy(() => import("./Widget.tsx"));
+/** «Світловий рік», its slides and its share picture: only when opened. */
+const WrappedScreen = lazy(() => import("./wrapped/WrappedScreen.tsx"));
+const RenderWrapped = lazy(() =>
+  import("./wrapped/WrappedScreen.tsx").then((m) => ({ default: m.RenderWrapped })),
+);
 
 function tabFromHash(): Tab {
   const hash = location.hash.replace(/^#\/?/, "");
@@ -33,6 +38,18 @@ function renderTarget(): { siteId: string; which: "today" | "tomorrow" } | null 
   return m ? { siteId: m[1] as string, which: m[2] as "today" | "tomorrow" } : null;
 }
 
+/** #/render/wrapped/<site>/<story|og>: the share picture of «Світловий рік», for the core. */
+function wrappedCard(): { siteId: string; format: "story" | "og" } | null {
+  const m = /^#\/render\/wrapped\/([a-z0-9][a-z0-9-]*)\/(story|og)$/.exec(location.hash);
+  return m ? { siteId: m[1] as string, format: m[2] as "story" | "og" } : null;
+}
+
+/** svitlo4u.info/<id>/wrapped: the building's «Світловий рік». */
+function wrappedPage(): string | null {
+  const m = /^\/([a-z0-9][a-z0-9-]{0,39})\/wrapped\/?$/.exec(location.pathname);
+  return m ? (m[1] as string) : null;
+}
+
 /** The building in the address (/<id>), or null: the person's own or the default (/, /my). */
 function siteFromPath(): string | null {
   const path = location.pathname.replace(/\/+$/, "");
@@ -49,8 +66,22 @@ function openMy(): void {
 
 export function App() {
   openMy();
+  const card = wrappedCard();
+  if (card)
+    return (
+      <Suspense fallback={null}>
+        <RenderWrapped siteId={card.siteId} format={card.format} />
+      </Suspense>
+    );
   const render = renderTarget();
   if (render) return <RenderSchedule siteId={render.siteId} which={render.which} />;
+  const year = wrappedPage();
+  if (year)
+    return (
+      <Suspense fallback={<div className="wrapped-wait" />}>
+        <WrappedScreen siteId={year} />
+      </Suspense>
+    );
   return <Site siteId={siteFromPath()} />;
 }
 

@@ -68,6 +68,14 @@ export function openTelegramLink(url: string): void {
   else window.open(url, "_blank", "noopener");
 }
 
+/**
+ * Post a picture (a public https address) to the person's Telegram story, with a caption (Bot API
+ * 7.8; an older client ignores it).
+ */
+export function shareToStory(mediaUrl: string, text: string): void {
+  if (initData) tell("web_app_share_to_story", { media_url: mediaUrl, text });
+}
+
 /** Signed launch data of the Mini App, null in a plain browser. */
 export const tgInitData = (): string | null => initData;
 export const inMiniApp = (): boolean => initData !== null;

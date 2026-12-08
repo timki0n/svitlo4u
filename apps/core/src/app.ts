@@ -28,6 +28,7 @@ import { registerGame } from "./api/game.ts";
 import { registerMe } from "./api/me.ts";
 import { RateLimiter, registerApiGuards } from "./api/rate-limit.ts";
 import { registerApi } from "./api/routes.ts";
+import { registerWrappedPages } from "./api/wrapped-pages.ts";
 import { Notifier } from "./channels/notifier.ts";
 import { type ChannelSender, Outbox } from "./channels/outbox.ts";
 import { SseHub } from "./channels/sse.ts";
@@ -51,6 +52,7 @@ import { ScheduleService } from "./services/schedule.ts";
 import { SiteStateStore } from "./services/state.ts";
 import { VoltageMonitor } from "./services/voltage.ts";
 import { NO_WEATHER, WeatherService } from "./services/weather.ts";
+import { WrappedService } from "./services/wrapped.ts";
 import { loadSitesConfig, type SiteConfig } from "./sites-config.ts";
 
 export type CoreDeps = {
@@ -291,13 +293,25 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
         ...(deps.weatherFetch ? { fetch: deps.weatherFetch } : {}),
       })
     : null;
+  // «Світловий рік»: the API, the link preview and the share picture count the same year.
+  const wrapped = new WrappedService({ store, sites: () => sites });
   registerApi(app, {
     sites,
     state,
     store,
     clock,
+    wrapped,
     weather: () => weather?.now() ?? NO_WEATHER,
     strict: deps.strictApi ?? Boolean(process.env.VITEST),
+  });
+  // Its page with a link preview and its share pictures (svitlo4u.info/<building>/wrapped).
+  registerWrappedPages(app, {
+    sites: () => sites,
+    wrapped,
+    images,
+    clock,
+    webDir: config.webDir,
+    publicUrl: config.publicUrl,
   });
   const game = new GameService({
     sites,

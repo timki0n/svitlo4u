@@ -28,6 +28,7 @@ import type { Clock } from "../runtime/clock.ts";
 import { lastFixedSchedule } from "../services/schedule.ts";
 import type { SiteStateStore } from "../services/state.ts";
 import { NO_WEATHER, type WeatherNow } from "../services/weather.ts";
+import type { WrappedService } from "../services/wrapped.ts";
 import { defaultSite, type SiteConfig } from "../sites-config.ts";
 import {
   openApiDocument,
@@ -47,6 +48,8 @@ export type ApiDeps = {
   clock: Clock;
   /** The weather now (Open-Meteo); absent: nothing falls. */
   weather?: () => WeatherNow;
+  /** «Світловий рік»: a building's last 365 days, counted once a day. */
+  wrapped: WrappedService;
   /** Validate every response against its schema (tests). */
   strict?: boolean;
 };
@@ -263,6 +266,16 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     return {
       siteId: params.siteId,
       ...scheduleChangeStats(store.schedules.versions(params.siteId, r.from, r.to), { tz }),
+    };
+  });
+
+  bind("wrapped", ({ params }, now) => {
+    const year = deps.wrapped.of(params.siteId, now);
+    return {
+      siteId: params.siteId,
+      votes: deps.wrapped.votes(params.siteId),
+      ready: year !== null,
+      year,
     };
   });
 

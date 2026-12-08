@@ -101,6 +101,18 @@ export {
   weekdayOf,
 } from "./intervals.ts";
 export {
+  BRIGHT_MONTH_SHARE,
+  LIGHT_YEAR_DAYS,
+  LIGHT_YEAR_MIN_DAYS,
+  type LightMonth,
+  type LightYear,
+  type LightYearInput,
+  lightYear,
+  lightYearDays,
+  QUICK_OUTAGE_MS,
+  type Stretch,
+} from "./light-year.ts";
+export {
   nearestOutageMessage,
   nearestOutageStart,
   nearestRestoreMessage,

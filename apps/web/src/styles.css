@@ -2040,3 +2040,75 @@ a {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* ── «Світловий рік»: the way into the year's story (its own styles load with it) ────────── */
+
+.year-teaser {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 14px 14px 16px;
+  border-radius: 22px;
+  background:
+    radial-gradient(120% 150% at 0% 0%, rgba(255, 122, 20, 0.2), transparent 58%), var(--surface);
+  box-shadow: var(--raised);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.year-teaser:active {
+  box-shadow: var(--inset);
+}
+
+/* a lit window */
+.year-teaser-mark {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: radial-gradient(circle at 38% 32%, #ffe2b3, #ff9a3d 58%, #ff7a14);
+  box-shadow: 0 0 14px rgba(255, 122, 26, 0.45);
+  animation: year-teaser-glow 2.6s ease-in-out infinite alternate;
+}
+
+.year-teaser-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.year-teaser-text b {
+  font-family: Unbounded, "Manrope Variable", sans-serif;
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.year-teaser-text span {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+@keyframes year-teaser-glow {
+  from {
+    box-shadow: 0 0 8px rgba(255, 122, 26, 0.3);
+  }
+  to {
+    box-shadow: 0 0 22px rgba(255, 122, 26, 0.7);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .year-teaser-mark {
+    animation: none;
+  }
+}
+
+/* the moment the year's story is loading */
+.wrapped-wait {
+  position: fixed;
+  inset: 0;
+  background: #121316;
+}

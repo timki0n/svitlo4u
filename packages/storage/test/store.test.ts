@@ -57,6 +57,27 @@ const power = (
   approximate,
 });
 
+describe("«Світловий рік»", () => {
+  it("the first record of a building's light: an outage or an event, whichever came first", () => {
+    expect(store.power.firstAt(SITE)).toBeNull();
+    store.power.record(SITE, power("off", min(30)), min(30));
+    store.power.record(SITE, power("on", min(40)), min(40));
+    expect(store.power.firstAt(SITE)).toBe(min(30));
+  });
+
+  it("answers to its questions: one per voter and question, counted by answer", () => {
+    expect(store.wrappedVotes.tally(SITE)).toEqual({});
+    expect(store.wrappedVotes.cast(SITE, "rescue", "voter-1", "powerbank", min(0))).toBe(true);
+    expect(store.wrappedVotes.cast(SITE, "rescue", "voter-1", "cafe", min(1))).toBe(false);
+    store.wrappedVotes.cast(SITE, "rescue", "voter-2", "powerbank", min(2));
+    store.wrappedVotes.cast(SITE, "light", "voter-2", "right", min(3));
+    expect(store.wrappedVotes.tally(SITE)).toEqual({
+      rescue: { powerbank: 2 },
+      light: { right: 1 },
+    });
+  });
+});
+
 describe("database", () => {
   it("migrates and enables WAL + foreign keys on a file database", () => {
     const dir = mkdtempSync(join(tmpdir(), "svitlo-db-"));
