@@ -70,6 +70,16 @@ export class ScheduleService {
     this.setState(site, stored, next ?? waiting(addDays(today, 1)), null, null, today);
   }
 
+  /**
+   * The building moved to another queue (its owner gave a new address): its schedule comes from
+   * the next poll of that queue, taken as it is — no «графік змінився» for what was another queue.
+   */
+  regroup(site: SiteConfig): void {
+    this.trackers.set(site.id, { today: null, tomorrow: null, ready: true });
+    this.deps.state.update(site.id, { schedule: null });
+    this.deps.bus.emit("schedule.updated", { siteId: site.id });
+  }
+
   onYasnoUpdate(update: YasnoUpdate): void {
     for (const site of this.deps.sites) {
       const group = update.groups[site.yasno.group];

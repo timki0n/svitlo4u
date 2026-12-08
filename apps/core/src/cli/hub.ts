@@ -3,7 +3,9 @@
  *
  *   node apps/core/src/cli/hub.ts new [--bot <username>]    a new hub: id, secret, the sticker's link
  *   node apps/core/src/cli/hub.ts link <hub id> [--bot …]   the sticker's link of a hub (to reprint)
- *   node apps/core/src/cli/hub.ts list                      every hub: building, owner
+ *   node apps/core/src/cli/hub.ts list                      every hub: building, owner, firmware
+ *   node apps/core/src/cli/hub.ts firmware <hub id> <policy> which firmware it gets: stable, test,
+ *                                                           off or x.y.z (as /firmware in the bot)
  *
  * On the server: `docker compose exec -T core node apps/core/src/cli/hub.ts new`. `new` prints
  * JSON with the secret (for `provision <id> <secret>` in the hub's console): pipe it into the
@@ -14,6 +16,7 @@ import { existsSync } from "node:fs";
 import { closeDatabase, createStore, openDatabase } from "@svitlo/storage";
 import { loadConfig } from "../config.ts";
 import { SystemClock } from "../runtime/clock.ts";
+import { firmwarePolicy } from "../services/fleet.ts";
 import { claimPayload, HubOwnership, NO_STATUS } from "../services/ownership.ts";
 import { loadSitesConfig } from "../sites-config.ts";
 
@@ -38,7 +41,7 @@ try {
     addSite: () => {},
     hubReady: () => {},
     status: () => NO_STATUS,
-    light: () => ({ power: "unknown", since: null }),
+    light: () => ({ power: "unknown", since: null, maintenance: null }),
   });
   if (command === "new") {
     const hub = ownership.newHub();
@@ -49,18 +52,21 @@ try {
     const payload = claimPayload(args[0], secret);
     console.log(JSON.stringify({ id: args[0], payload, link: linkOf(payload) }));
   } else if (command === "list") {
-    const rows = [
-      ...sites.flatMap((s) => (s.hub ? [store.hubs.get(s.hub.id)] : [])),
-      ...store.hubs.listWithSecret(),
-    ];
-    for (const row of rows) {
-      if (!row) continue;
+    for (const row of store.hubs.list()) {
+      const seen = row.seenAt !== null ? new Date(row.seenAt).toISOString() : "-";
       console.log(
-        `${row.id}\t${row.siteId ?? "-"}\towner ${row.ownerUserId ?? "-"}\tfirmware ${row.firmware}`,
+        `${row.id}\t${row.siteId ?? "-"}\towner ${row.ownerUserId ?? "-"}\tfirmware ${row.firmware}\truns ${row.fw ?? "-"} ${row.build ?? ""}\tseen ${seen}`,
       );
     }
+  } else if (command === "firmware" && args[0] && args[1]) {
+    const policy = firmwarePolicy(args[1]);
+    if (!policy) throw new Error(`firmware: stable, test, off or x.y.z, not ${args[1]}`);
+    if (!store.hubs.setFirmware(args[0], policy)) throw new Error(`unknown hub ${args[0]}`);
+    console.log(JSON.stringify({ id: args[0], firmware: policy }));
   } else {
-    console.error("usage: hub.ts new [--bot <username>] | link <hub id> [--bot …] | list");
+    console.error(
+      "usage: hub.ts new [--bot <username>] | link <hub id> [--bot …] | list | firmware <hub id> stable|test|off|x.y.z",
+    );
     process.exitCode = 2;
   }
 } catch (error) {

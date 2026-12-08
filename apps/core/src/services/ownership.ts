@@ -17,6 +17,7 @@ import {
   defaultSite,
   type HubDeviceConfig,
   ownerSiteConfig,
+  type SiteAddress,
   type SiteConfig,
 } from "../sites-config.ts";
 
@@ -89,8 +90,12 @@ export type OwnershipDeps = {
   /** A hub got its building: reports drive it from now on. */
   hubReady: (device: HubDeviceConfig) => void;
   status: (siteId: string) => HubStatus;
-  /** The light at a building now. */
-  light: (siteId: string) => { power: "on" | "off" | "unknown"; since: number | null };
+  /** The light at a building now, and its «Обслуговування» if one goes on. */
+  light: (siteId: string) => {
+    power: "on" | "off" | "unknown";
+    since: number | null;
+    maintenance: { since: number; until: number } | null;
+  };
 };
 
 export class HubOwnership {
@@ -99,7 +104,8 @@ export class HubOwnership {
   constructor(deps: OwnershipDeps) {
     this.deps = deps;
     // sites.yaml hubs get a row too: their owner lives there.
-    for (const hub of deps.configHubs) deps.store.hubs.ensure(hub.id, hub.siteId, deps.clock.now());
+    for (const hub of deps.configHubs)
+      deps.store.hubs.ensure(hub.id, hub.siteId, deps.clock.now(), hub.firmware);
   }
 
   /** A hub made at the bench: its id, secret and the sticker's /start payload. */
@@ -155,7 +161,13 @@ export class HubOwnership {
   createBuilding(
     hubId: string,
     userId: number,
-    building: { name: string; feed: (typeof YASNO_FEEDS)[number]; group: string },
+    building: {
+      name: string;
+      feed: (typeof YASNO_FEEDS)[number];
+      group: string;
+      /** The address the owner gave (its queue is `group`). */
+      address?: SiteAddress | null;
+    },
   ): SiteConfig | null {
     const { store, clock } = this.deps;
     const row = store.hubs.get(hubId);
@@ -175,6 +187,9 @@ export class HubOwnership {
       yasnoGroup: building.group,
       access: "link",
       origin: "owner",
+      address: building.address?.text ?? null,
+      streetId: building.address?.streetId ?? null,
+      houseId: building.address?.houseId ?? null,
     };
     store.sites.upsert(siteRow, now);
     store.hubs.claim(hubId, userId, id, now);
@@ -208,6 +223,8 @@ export class HubOwnership {
             name: site.name,
             access: site.access,
             renamable: site.origin === "owner" && hub !== undefined,
+            address: site.address?.text ?? null,
+            group: site.yasno.group,
           },
           ...this.deps.light(site.id),
           hub: hub ? { id: hub.id, status: this.deps.status(site.id) } : null,
@@ -311,6 +328,25 @@ export class HubOwnership {
     return [...owners];
   }
 
+  /**
+   * The owner's building moved: another address, and the queue YASNO gives it. Only for a
+   * building its owner created (a sites.yaml one keeps its queue in the file).
+   */
+  move(userId: number, siteId: string, address: SiteAddress, group: string): SiteConfig | null {
+    const site = this.site(siteId);
+    if (site?.origin !== "owner" || !this.editable(userId, siteId)) return null;
+    if (!/^\d{1,3}\.\d$/.test(group)) return null;
+    this.deps.store.sites.setAddress(siteId, address, group, this.deps.clock.now());
+    site.address = address;
+    site.yasno.group = group;
+    return site;
+  }
+
+  /** The person may change the building: its hub is theirs. */
+  private editable(userId: number, siteId: string): boolean {
+    return this.deps.store.hubs.listByOwner(userId).some((row) => row.siteId === siteId);
+  }
+
   rename(userId: number, hubId: string, name: string): SiteConfig | null {
     const row = this.deps.store.hubs.get(hubId);
     const site = row?.siteId ? this.site(row.siteId) : null;
@@ -318,6 +354,24 @@ export class HubOwnership {
     this.deps.store.sites.rename(site.id, name, this.deps.clock.now());
     (site as { name: string }).name = name;
     return site;
+  }
+
+  /**
+   * The admin's word on an owner's building: in the public list (everyone can pick it in the bot
+   * and find it by its address) or only by its link, as it is born. Buildings of sites.yaml are
+   * not changed here: their access is the file's.
+   */
+  setAccess(siteId: string, access: "public" | "link"): SiteConfig | null {
+    const site = this.site(siteId);
+    if (site?.origin !== "owner") return null;
+    this.deps.store.sites.setAccess(site.id, access, this.deps.clock.now());
+    (site as { access: string }).access = access;
+    return site;
+  }
+
+  /** The owners' buildings, for the admin: which of them are in the public list. */
+  ownedSites(): SiteConfig[] {
+    return this.deps.sites().filter((s) => s.origin === "owner");
   }
 
   /** The owner lets the hub go: the next scan of its sticker takes it, with the building. */
@@ -339,6 +393,7 @@ function deviceOf(row: HubRow): HubDeviceConfig {
     kind: "hub",
     secretEnv: "",
     silentAlertMs: 2 * 60_000,
+    unknownAfterMs: 10 * 60_000,
     firmware: row.firmware,
     siteId: row.siteId ?? "",
     secret: row.secret as string,

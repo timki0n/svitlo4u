@@ -9,11 +9,22 @@
  *   POST /api/v1/me/chats/:chatId/feed   {threadId, on}  a chat of my building: a feed or not
  *   POST /api/v1/me/chats/:chatId/remove {threadId}      stop the notices there; the bot leaves
  *                                                        when nothing else is followed there
+ *   PUT  /api/v1/me/buildings/:siteId/address {street, house, streetName, houseName}
+ *        my building moved: its address (YASNO's search) and the queue YASNO gives it
+ *   POST /api/v1/me/buildings/:siteId/maintenance {minutes: 30|60|180}
+ *        «Обслуговування»: nothing my hub reports is recorded or announced till then (a building
+ *        I own; the admin: any); DELETE …/maintenance: it is over
  */
 import type { Store } from "@svitlo/storage";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import type { YasnoAddresses } from "../adapters/yasno-addresses.ts";
 import type { Clock } from "../runtime/clock.ts";
+import {
+  MAINTENANCE_MINUTES,
+  type MaintenanceMinutes,
+  type MaintenanceService,
+} from "../services/maintenance.ts";
 import { cleanName, type HubOwnership, NAME_MAX } from "../services/ownership.ts";
 import { isAdminUser, SITE_ID, type SiteConfig } from "../sites-config.ts";
 import type { MeView } from "./me-view.ts";
@@ -28,6 +39,11 @@ export type MeDeps = {
   botUsername: () => string | null;
   /** The bot leaves a chat. */
   leaveChat: (siteId: string, chatId: number) => Promise<boolean>;
+  /** YASNO's address search: a moved building's queue. */
+  addresses: YasnoAddresses;
+  maintenance: MaintenanceService;
+  /** A building got another address and queue: its schedule follows. */
+  moved: (site: SiteConfig, byUserId: number) => void;
 };
 
 const HubParams = z.object({ hubId: z.string().regex(/^hub-[0-9a-f]{6}$/) });
@@ -41,6 +57,19 @@ const NameBody = z.object({
 const ChatParams = z.object({ chatId: z.coerce.number().int().negative() });
 const FeedBody = z.object({ threadId: z.number().int().min(0), on: z.boolean() });
 const RemoveBody = z.object({ threadId: z.number().int().min(0) });
+const BuildingParams = z.object({ siteId: z.string().regex(SITE_ID) });
+const YasnoId = z.number().int().positive().max(1e9);
+const AddressBody = z.object({
+  street: YasnoId,
+  house: YasnoId,
+  streetName: z.string().min(1).max(120),
+  houseName: z.string().min(1).max(40),
+});
+const MaintenanceBody = z.object({
+  minutes: z
+    .number()
+    .refine((m): m is MaintenanceMinutes => (MAINTENANCE_MINUTES as readonly number[]).includes(m)),
+});
 
 export function registerMe(app: FastifyInstance, deps: MeDeps): void {
   const fail = (reply: FastifyReply, status: number, error: string) =>
@@ -165,6 +194,58 @@ export function registerMe(app: FastifyInstance, deps: MeDeps): void {
     if (!chat) return reply;
     if (!on.success) return fail(reply, 400, "invalid_request");
     deps.store.telegram.setReadOnly(chat.siteId, chat.chatId, chat.threadId, on.data.on);
+    return me(user);
+  });
+
+  app.put("/api/v1/me/buildings/:siteId/address", async (request, reply) => {
+    const user = signedIn(request, reply);
+    if (!user) return reply;
+    const params = BuildingParams.safeParse(request.params);
+    const body = AddressBody.safeParse(request.body);
+    if (!params.success || !body.success) return fail(reply, 400, "invalid_request");
+    const { street, house, streetName, houseName } = body.data;
+    const text = `${cleanName(streetName) ?? ""}, ${cleanName(houseName) ?? ""}`;
+    let group: string | null;
+    try {
+      group = await deps.addresses.group(street, house);
+    } catch {
+      return fail(reply, 502, "yasno_unavailable");
+    }
+    if (!group) return fail(reply, 422, "no_group");
+    const site = deps.ownership.move(
+      user.id,
+      params.data.siteId,
+      { text, streetId: street, houseId: house },
+      group,
+    );
+    if (!site) return fail(reply, 403, "not_yours");
+    deps.moved(site, user.id);
+    return me(user);
+  });
+
+  /** A building the person may pause: one they own, or any for the admin. */
+  const pausable = (user: MiniAppUser, siteId: string) =>
+    deps.sites().some((s) => s.id === siteId) &&
+    (deps.ownership.sitesOwnedBy(user.id).includes(siteId) || isAdminUser(deps.sites(), user.id));
+
+  app.post("/api/v1/me/buildings/:siteId/maintenance", async (request, reply) => {
+    const user = signedIn(request, reply);
+    if (!user) return reply;
+    const params = BuildingParams.safeParse(request.params);
+    const body = MaintenanceBody.safeParse(request.body);
+    if (!params.success || !body.success) return fail(reply, 400, "invalid_request");
+    if (!pausable(user, params.data.siteId)) return fail(reply, 403, "not_yours");
+    deps.maintenance.start(params.data.siteId, body.data.minutes as MaintenanceMinutes, user.id);
+    return me(user);
+  });
+
+  app.delete("/api/v1/me/buildings/:siteId/maintenance", async (request, reply) => {
+    const user = signedIn(request, reply);
+    if (!user) return reply;
+    const params = BuildingParams.safeParse(request.params);
+    if (!params.success) return fail(reply, 400, "invalid_request");
+    if (!pausable(user, params.data.siteId)) return fail(reply, 403, "not_yours");
+    deps.maintenance.end(params.data.siteId);
     return me(user);
   });
 

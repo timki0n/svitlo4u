@@ -40,6 +40,8 @@ const hubDevice = z.object({
     .int()
     .positive()
     .default(2 * 60_000),
+  /** No report this long → the site's light is shown as unknown (default: 10 minutes). */
+  unknownAfterMs: z.number().int().positive().optional(),
   /**
    * Updates over the air: "latest" (the newest released `hub-v*`, upgrades only), a pinned
    * "x.y.z" (also a downgrade) or "off".
@@ -153,9 +155,13 @@ export type TelegramSiteConfig = Omit<
   silentChats: ChatTarget[];
 };
 export type SiteAccess = "public" | "link";
+/** An address as YASNO's search gave it: the text stays, YASNO's ids change now and then. */
+export type SiteAddress = { text: string; streetId: number; houseId: number };
 export type SiteConfig = Omit<z.infer<typeof siteSchema>, "devices" | "detector" | "telegram"> & {
   /** "config": from sites.yaml; "owner": created by a hub's owner in the bot (kept in the DB). */
   origin: "config" | "owner";
+  /** An owner's building: the address its owner gave (the search finds a public one by it). */
+  address?: SiteAddress | null;
   esp: EspDeviceConfig[];
   plug: PlugDeviceConfig | null;
   /** A hub site has its hub instead of ESP devices and a zigbee2mqtt plug. */
@@ -246,7 +252,17 @@ export type OwnerSiteRow = {
   yasnoDso: number;
   yasnoGroup: string;
   access: string;
+  address?: string | null;
+  streetId?: number | null;
+  houseId?: number | null;
 };
+
+/** The row's address, when it has a whole one. */
+export function rowAddress(row: OwnerSiteRow): SiteAddress | null {
+  return row.address && row.streetId != null && row.houseId != null
+    ? { text: row.address, streetId: row.streetId, houseId: row.houseId }
+    : null;
+}
 
 /**
  * A building its owner created in the bot: served by the home site's bot (announcements to its
@@ -268,6 +284,7 @@ export function ownerSiteConfig(
     owners: [],
     yasno: { region: row.yasnoRegion, dso: row.yasnoDso, group: row.yasnoGroup },
     origin: "owner",
+    address: rowAddress(row),
     esp: [],
     plug: null,
     hub: hub ? { ...hub, siteId: row.id } : null,

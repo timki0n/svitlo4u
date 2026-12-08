@@ -171,22 +171,29 @@ function view(data, now, fresh) {
   const tomorrow = after && (hasPlan(after) || isEmergency(after)) ? after : null;
   const emergency = today !== null && isEmergency(today);
   const next = data.next && data.next.at > now ? data.next : null;
+  // «Обслуговування» (API 1.8): the owner works on the hub, the light is not followed till then
+  const pause = data.maintenance || null;
   let note = null;
   if (emergency) note = { text: "Екстрені відключення", color: C.warn };
   else if (next) note = { text: next.label, color: C.text };
-  else if (data.power === "off") note = { text: "Коли повернуть — невідомо", color: C.muted };
+  else if (data.power === "off" && !pause)
+    note = { text: "Коли повернуть — невідомо", color: C.muted };
   return {
     now,
     fresh,
     name: data.name,
     updated: data.now,
-    power: data.power,
+    power: pause ? "maintenance" : data.power,
     title: data.title,
-    tone: data.power === "on" ? C.light : data.power === "off" ? C.cool : C.muted,
-    since:
-      data.power !== "unknown" && data.since !== null
-        ? sinceText(data.since, now)
-        : "датчик не відповідає",
+    tone: pause ? C.muted : data.power === "on" ? C.light : data.power === "off" ? C.cool : C.muted,
+    // no link with the building: since when it is silent, its light is not known
+    since: pause
+      ? `до ${hhmm(pause.until)}`
+      : data.since === null
+        ? "датчик не відповідає"
+        : data.power !== "unknown"
+          ? sinceText(data.since, now)
+          : `немає зв'язку ${sinceText(data.since, now)}`,
     next,
     note,
     // the corner says when the data is old
@@ -522,7 +529,13 @@ function centered(stack) {
 
 function bulb(stack, power, size, color) {
   const name =
-    power === "on" ? "lightbulb.fill" : power === "off" ? "lightbulb.slash" : "questionmark.circle";
+    power === "maintenance"
+      ? "wrench.and.screwdriver"
+      : power === "on"
+        ? "lightbulb.fill"
+        : power === "off"
+          ? "lightbulb.slash"
+          : "questionmark.circle";
   const symbol = SFSymbol.named(name);
   if (!symbol) return;
   symbol.applyFont(Font.semiboldSystemFont(size));

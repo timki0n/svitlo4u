@@ -27,6 +27,31 @@ export const sites = sqliteTable("sites", {
   access: text("access").notNull().default("public"),
   origin: text("origin").notNull().default("config"),
   updatedAt: integer("updated_at").notNull(),
+  /**
+   * An owner's building: the address its owner gave in the bot ("вул. Хрещатик, 22") and YASNO's
+   * ids for it then (they change now and then; the text is what is compared). Null for sites.yaml.
+   */
+  address: text("address"),
+  streetId: integer("street_id"),
+  houseId: integer("house_id"),
+});
+
+/**
+ * «Обслуговування»: a building whose owner (or the admin) works on its hub or plug. Until `until`
+ * nothing it reports is recorded or announced; the light shown before (`power`, `since`) is what
+ * the end compares with.
+ */
+export const siteMaintenance = sqliteTable("site_maintenance", {
+  siteId: text("site_id")
+    .primaryKey()
+    .references(() => sites.id),
+  startedAt: integer("started_at").notNull(),
+  until: integer("until").notNull(),
+  /** Telegram user who started it. */
+  byUserId: integer("by_user_id"),
+  /** on | off | unknown */
+  power: text("power").notNull(),
+  since: integer("since"),
 });
 
 /**
@@ -43,10 +68,19 @@ export const hubs = sqliteTable(
     siteId: text("site_id").references(() => sites.id),
     /** Telegram user id of the owner: hub alerts and «Мої будинки». */
     ownerUserId: integer("owner_user_id"),
-    /** sites.yaml-like policy: "latest", "off" or a pinned "x.y.z". */
+    /**
+     * Which firmware the hub gets (docs/hub-protocol.md → Updates): "latest" (the stable
+     * releases, the default), "test" (the test releases too: the hubs that try a version first),
+     * a pinned "x.y.z" (also a downgrade) or "off". The admin sets it with /firmware; a sites.yaml
+     * hub starts with its `firmware`.
+     */
     firmware: text("firmware").notNull().default("latest"),
     createdAt: integer("created_at").notNull(),
     claimedAt: integer("claimed_at"),
+    /** What it last said it runs — the version, the build (0.2.7+) — and when it said so. */
+    fw: text("fw"),
+    build: text("build"),
+    seenAt: integer("seen_at"),
   },
   (t) => [index("hubs_by_owner").on(t.ownerUserId)],
 );
@@ -273,6 +307,22 @@ export const hubHealth = sqliteTable(
     redone: integer("redone").notNull(),
     plugRssi: integer("plug_rssi"),
     plugGaps: integer("plug_gaps"),
+    /** The Zigbee network's channel (firmware 0.2.7+, like the columns below). */
+    zbChannel: integer("zb_channel"),
+    /**
+     * The Zigbee radio's own counters since the boot: sends no acknowledgement came to, waits for
+     * one cut short by Wi-Fi, receptions cut short by Wi-Fi, sends put off by a busy channel,
+     * frames that came damaged.
+     */
+    radioNoack: integer("radio_noack"),
+    radioAckCoex: integer("radio_ack_coex"),
+    radioRxCoex: integer("radio_rx_coex"),
+    radioBusy: integer("radio_busy"),
+    radioCrc: integer("radio_crc"),
+    /** Requests to the core that got no answer: no connection, could not be written, no reply. */
+    errConn: integer("err_conn"),
+    errSend: integer("err_send"),
+    errWait: integer("err_wait"),
   },
   (t) => [primaryKey({ columns: [t.hubId, t.t] })],
 );
@@ -331,6 +381,17 @@ export const hubSilences = sqliteTable(
     off: integer("off", { mode: "boolean" }).notNull(),
     saved: integer("saved", { mode: "boolean" }).notNull(),
     plugRssi: integer("plug_rssi"),
+    /** The Zigbee radio's counters over its first half-minute (firmware 0.2.7+; see hub_health). */
+    radioNoack: integer("radio_noack"),
+    radioAckCoex: integer("radio_ack_coex"),
+    radioRxCoex: integer("radio_rx_coex"),
+    radioBusy: integer("radio_busy"),
+    radioCrc: integer("radio_crc"),
+    /** Its failed reads by the Zigbee stack's status: no acknowledgement, busy, other (the last). */
+    stNoack: integer("st_noack"),
+    stBusy: integer("st_busy"),
+    stOther: integer("st_other"),
+    stLast: integer("st_last"),
   },
   (t) => [primaryKey({ columns: [t.hubId, t.boot, t.upMs] })],
 );

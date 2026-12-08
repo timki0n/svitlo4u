@@ -89,6 +89,12 @@ const ICONS = {
     </>
   ),
   check: <path d="M20 6 9 17l-5-5" />,
+  pin: (
+    <>
+      <path d="M12 21s-7-6.2-7-11.2a7 7 0 0 1 14 0C19 14.8 12 21 12 21z" />
+      <circle cx="12" cy="9.8" r="2.5" />
+    </>
+  ),
 };
 
 export function Icon({
@@ -204,8 +210,17 @@ export function Header({ children, mark = true }: { children: ReactNode; mark?: 
   );
 }
 
-export type Tab = "now" | "schedule" | "history" | "game" | "my" | "add" | "about" | "widget";
-type NavTab = Exclude<Tab, "my" | "add" | "about" | "widget">;
+export type Tab =
+  | "now"
+  | "schedule"
+  | "history"
+  | "game"
+  | "my"
+  | "add"
+  | "addresses"
+  | "about"
+  | "widget";
+type NavTab = Exclude<Tab, "my" | "add" | "addresses" | "about" | "widget">;
 
 export function Nav({ tab, site }: { tab: Tab; site: Site | null }) {
   // The game plays on the windows of ЖК 4U's figure.

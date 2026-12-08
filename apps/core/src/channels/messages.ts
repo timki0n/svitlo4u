@@ -2,7 +2,13 @@
  * Telegram texts (HTML). Power notices keep the legacy bot's wording so subscribers see the same
  * messages; new ones (false alarm, admin alerts, /health) follow the same style.
  */
-import { formatDurationLong, formatHHMM, type PowerState, scheduleLink } from "@svitlo/domain";
+import {
+  formatDurationLong,
+  formatHHMM,
+  KYIV_TZ,
+  type PowerState,
+  scheduleLink,
+} from "@svitlo/domain";
 import { DEFAULT_VOLTAGE_WATCH } from "../services/voltage.ts";
 import type { SiteConfig } from "../sites-config.ts";
 
@@ -95,7 +101,11 @@ export function voltageLine(voltage: number): string {
   return `🔌 Напруга: ${Math.round(voltage)} В${mark}`;
 }
 
-/** /status — legacy wording, plus the plug's voltage while there is power. */
+/**
+ * /status — legacy wording, plus the plug's voltage while there is power. `unknown` with a `since`:
+ * the building was heard until then and is silent now (its hub has no link), so neither «є» nor
+ * «немає» is claimed; without one nothing was heard from it yet.
+ */
 export function statusText(options: {
   power: PowerState;
   since: number | null;
@@ -103,10 +113,18 @@ export function statusText(options: {
   plan: { restore: string; outage: string } | null;
   linkUrl: string;
   voltage?: { value: number; at: number | null } | null;
+  /** For the time the building was last heard at (default: Kyiv). */
+  tz?: string;
+  /** «Обслуговування» going on: said instead of the light. */
+  maintenance?: { since: number; until: number } | null;
 }): string {
   const duration =
     options.since !== null ? formatDurationLong(seconds(options.now - options.since)) : "";
   const noSchedule = `⚠️ Не вдалося отримати ${scheduleLink({ tz: "UTC", linkUrl: options.linkUrl }, "графік")}`;
+  if (options.maintenance) {
+    const until = formatHHMM(options.maintenance.until, options.tz ?? KYIV_TZ);
+    return `🛠 Обслуговування хаба до ${until}: світло зараз не відстежується.\n${options.plan?.outage ?? noSchedule}`;
+  }
   if (options.power === "off") {
     const state = duration ? `❌ світла немає ${duration}` : "❌ світла немає";
     return `${state}\n${options.plan?.restore ?? noSchedule}`;
@@ -118,6 +136,10 @@ export function statusText(options: {
       v && v.at !== null && options.now - v.at <= STATUS_VOLTAGE_MAX_AGE_MS && v.value > 50;
     const lines = [state, ...(fresh ? [voltageLine(v.value)] : [])];
     return `${lines.join("\n")}\n${options.plan?.outage ?? noSchedule}`;
+  }
+  if (options.since !== null) {
+    const heard = formatHHMM(options.since, options.tz ?? KYIV_TZ);
+    return `❔ Стан світла невідомий: немає зв'язку з будинком з ${heard} (уже ${duration}).\n${options.plan?.outage ?? noSchedule}`;
   }
   return `❔ Стан світла поки невідомий: датчик ще не відповів.\n${options.plan?.outage ?? noSchedule}`;
 }
@@ -154,6 +176,25 @@ export const FEED_USAGE_TEXT =
 export function followText(site: SiteConfig): string {
   return `✅ Сюди приходитимуть сповіщення про світло в «${escapeHtml(site.name)}». /sub — вимкнути.`;
 }
+
+const PICK_ABOUT = "👋 Бот показує, чи є світло у вашому будинку, і графіки відключень.";
+
+/**
+ * Plain /start in a private chat, over the buttons of the public buildings. `current`: the building
+ * the chat has chosen already when no button names it (one opened by its link, an owner's).
+ */
+export function pickText(current: SiteConfig | null = null): string {
+  return current
+    ? `${PICK_ABOUT} Зараз ваш будинок: «${escapeHtml(current.name)}». Можна обрати інший:`
+    : `${PICK_ABOUT} Оберіть свій будинок:`;
+}
+
+/** In the picker: before the name of the building the chat has chosen already. */
+export const PICK_MARK = "✓ ";
+/** The picker's last button: the Mini App, where a building is found by its address. */
+export const PICK_SEARCH_BUTTON = "Знайти за адресою";
+/** A button of an old picker whose building is no longer offered. */
+export const PICK_GONE_TEXT = "Такого будинку вже немає в списку";
 
 /** The address of a building's page. */
 export function sitePageUrl(site: SiteConfig): string {

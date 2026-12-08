@@ -9,21 +9,30 @@ plug's last answer; the first answer after that means it is back. The hub decide
 tells the core when it happened by its own clock (the last answer before the silence, the first
 one after it), so the core gets exact times even when the internet was down in between.
 
-The alert delay follows the plug's signal at the hub (averaged over about a minute): 17 s from
-−70 dBm, 20 s to −78, 24 s below. A shorter silence is a problem of the link, not
-the light: the radio link drops for up to ~15 s now and then (a router renews its links every
-15 s; at −79 dBm two such gaps came as false «off», 2026-11-16). They are counted (`plug.gaps`)
-and tell the admin. A blink of the power shorter than the delay looks the same (the TS011F does
-not announce itself when it starts again, and needs 3–4 s to: a 5 s unplug is ~8.4 s of silence)
-and is not an outage on purpose. The time in the notice stays exact; the delay is only how soon
-it comes.
+A shorter silence is a problem of the link, not the light. Such gaps are counted (`plug.gaps`) and
+tell the admin. A blink of the power shorter than the delay looks the same (the TS011F does not
+announce itself when it starts again, and needs 3–4 s to: a 5 s unplug is ~8.4 s of silence) and
+is not an outage on purpose. The time in the notice stays exact; the delay is only how soon it
+comes.
+
+**The alert delay is 55 s, always** (0.2.7): one number, whatever the signal. It comes from the
+hub's own journal of 22–26.11.2026 — 4 days beside its router, 166 silences of 3 s and more, 10
+real outages (each matched by a second device on the same mains) and 5 false «off» of 22–52 s in
+one night. That night the plug fell silent 62 times in 100 minutes, up to 51.7 s, with the hub's
+own Wi-Fi working all the while and the mains steady. The delays before — 15 to 24 s by the plug's
+signal — let through every false «off» there has been (the earlier ones were 15 to 23 s long).
+Replayed on that journal, a flat delay gives 5 false «off» at 17 s, 3 at 30 s, 1 at 40 s and none
+at 55 s. A delay that followed the link (30 s when calm, 75 s for ten minutes after a silence)
+gave none either and told real outages sooner, but it is a rule to trust where 55 s is a number.
 
 The last 2 s of the delay are a look of their own (0.2.6): the hub sends a plain report — what an
-alert would do to the shared radio anyway — and reads the plug every 0.4 s. Before that the
-delays were 15/18/22 s, and three false «off» in a row (delays of 18, 22 and 15 s; the last one
-on 2026-11-20 at −36 dBm, a metre from the router) had the plug answering 0.2–0.9 s after the
-word was out. Why the plug goes quiet with the mains on is not known yet: the hub journals every
-silence of 3 s or more (`silences`) to find out.
+alert would do to the shared radio anyway — and reads the plug every 0.4 s.
+
+Why the plug goes quiet with the mains on is not known yet. The hub journals every silence of 3 s
+or more (`silences`), since 0.2.7 with the radio's own counters over its first half-minute: a dead
+plug should show sends that nobody acknowledged on a quiet channel, a deaf radio a busy channel,
+damaged frames or Wi-Fi taking the radio. Once that is seen on real cases, the delay can follow
+the evidence instead of the clock.
 
 The hub also tells the plug to come on whenever the power returns (Tuya `0x8002` and ZCL
 `StartUpOnOff` of its On/Off cluster) and turns it on after its own start and after an outage.
@@ -47,7 +56,7 @@ back within milliseconds.
   "up": 1234.567,
   "rst": "sw",
   "why": "Wi-Fi went silent",
-  "fw": "0.2.6",
+  "fw": "0.2.7",
   "plug": {
     "paired": true,
     "mains": "on",
@@ -56,7 +65,8 @@ back within milliseconds.
     "rssi": -61,
     "gaps": 0,
     "longestGap": 0,
-    "delay": 17,
+    "delay": 55,
+    "ch": 20,
     "rssiAvg": -62
   },
   "events": [{ "up": -310.4, "mains": "off" }, { "up": 1210.882, "mains": "on" }],
@@ -68,8 +78,12 @@ back within milliseconds.
     "down": 4.6,
     "kicks": 0,
     "lost": 0,
-    "redone": 5
+    "redone": 5,
+    "errConn": 1,
+    "errSend": 0,
+    "errWait": 4
   },
+  "radio": { "noack": 412, "ackCoex": 9, "rxCoex": 57, "busy": 3, "crc": 1280 },
   "ota": { "state": "idle", "version": null, "error": null, "rejected": null },
   "silences": [
     {
@@ -86,7 +100,16 @@ back within milliseconds.
       "end": "read",
       "off": false,
       "saved": true,
-      "rssi": -36
+      "rssi": -36,
+      "noack": 22,
+      "ackCoex": 0,
+      "rxCoex": 3,
+      "busy": 41,
+      "crc": 96,
+      "stNoack": 4,
+      "stBusy": 8,
+      "stOther": 0,
+      "stLast": 0
     }
   ]
 }
@@ -102,6 +125,7 @@ back within milliseconds.
 | `rst`             | reset reason of this boot, as in the ESP protocol (`poweron`, `brownout`, `sw`, …)     |
 | `why`             | 0.2.6+, only when the hub restarted itself: its word on it (see Restarts)              |
 | `fw`              | firmware version                                                                       |
+| `build`           | 0.2.7+: `prod`, `debug`, `rehearsal` or `secure` (firmware/hub/README.md → Builds)     |
 | `plug.paired`     | a plug is paired                                                                       |
 | `plug.mains`      | `on` (plug answers), `off` (plug silent) or `unknown` (not decided yet after boot)     |
 | `plug.since`      | hub uptime (s) when the current `mains` verdict began, `null` if unknown               |
@@ -109,7 +133,8 @@ back within milliseconds.
 | `plug.rssi`       | signal of the plug's last answer, dBm, `null` if none                                  |
 | `plug.gaps`       | silences shorter than the alert delay since the boot: gaps of the radio link           |
 | `plug.longestGap` | the longest of them, s                                                                 |
-| `plug.delay`      | the alert delay now, s (follows the signal)                                            |
+| `plug.delay`      | the alert delay, s (55 since 0.2.7; it followed the plug's signal before)              |
+| `plug.ch`         | 0.2.7+: the Zigbee network's channel (11–26), `null` until the network is up           |
 | `plug.rssiAvg`    | the plug's signal averaged over about a minute, dBm, `null` if none                    |
 | `events`          | mains changes the core has not acknowledged yet, oldest first, by hub uptime (s)       |
 | `events[].up`     | negative (0.2.6+): that long before this boot — the event outlived a restart           |
@@ -121,6 +146,14 @@ back within milliseconds.
 | `wifi.kicks`      | reconnects the hub's watchdog had to force                                             |
 | `wifi.lost`       | reports that got no answer, neither on the kept connection nor on a new one            |
 | `wifi.redone`     | reports whose kept connection was dead and that went through on a new one              |
+| `wifi.errConn`    | 0.2.7+: requests that got no answer because no connection came up (address, TCP, TLS)  |
+| `wifi.errSend`    | 0.2.7+: …because the request could not be written                                      |
+| `wifi.errWait`    | 0.2.7+: …because the reply never came                                                  |
+| `radio.noack`     | 0.2.7+, the Zigbee radio since the boot: sends that no acknowledgement came to         |
+| `radio.ackCoex`   | waits for an acknowledgement that Wi-Fi cut short by taking the radio                  |
+| `radio.rxCoex`    | receptions (and own acknowledgements) that Wi-Fi cut short                             |
+| `radio.busy`      | sends put off because the channel was busy                                             |
+| `radio.crc`       | frames that came damaged                                                               |
 | `ota.state`       | `idle`, `downloading`, `ready` (waits to restart into it) or `failed`                  |
 | `ota.version`     | the version being downloaded / ready / failed, else `null`                             |
 | `ota.error`       | why the last attempt failed (`http 403`, `sha256`, `version`, …), else `null`          |
@@ -144,6 +177,10 @@ One entry of `silences` (all of it is diagnostics; the mains verdict does not de
 | `off`            | it was told as an outage                                                              |
 | `saved`          | it outlasted the delay and the plug answered in the last look                         |
 | `rssi`           | the signal of the message that ended it, dBm                                          |
+| `noack` … `crc`  | 0.2.7+: the radio's counters (as in `radio`) over its first 30 s                      |
+| `stNoack`        | 0.2.7+: its failed reads the Zigbee stack put down to no acknowledgement (`0xe9`)     |
+| `stBusy`         | …to a busy channel (`0xe1`)                                                           |
+| `stOther`        | …to anything else; `stLast` is the last such status                                   |
 
 Times are hub uptimes, not clock times: the core converts them as
 `receivedAt − (up − event.up) × 1000`. No clock sync is needed and an internet gap does not shift
@@ -166,11 +203,22 @@ switch between the setup page and normal work. Since 0.2.6:
   (one from before 0.2.6) makes the hub drop them;
 - `why` says what restarted it: one of the watchdog's rules (`the event loop stopped`,
   `the Wi-Fi reconnect hung`, `the Wi-Fi driver stopped answering`,
-  `no Wi-Fi events after a reconnect`, `Wi-Fi went silent`), `update`, `setup page`, `pairing`,
-  `back to work`, `console`. A crash says nothing: `rst` is `panic` or `wdt` then.
+  `no Wi-Fi events after a reconnect`, `Wi-Fi went silent`), a start that found no plug and sent
+  the hub back to its setup page (0.2.7: `Zigbee did not start`, `no plug found`; see Provisioning),
+  `update`, `setup page`, `pairing`, `back to work`, `console`. Leaving a setup page such a start
+  opened, the next start says so: `pairing after: no plug found`, `back to work after: Zigbee did
+  not start`. A crash says nothing: `rst` is `panic` or `wdt` then.
 
 Measured need (2026-11-20): the home's internet was down for 2.5 hours, the hub restarted itself
 85 minutes in, and nothing kept why; an outage in that time would have been lost with the restart.
+
+What `why` showed at once (23–25.11.2026): four restarts by `Wi-Fi went silent`, each a minute or
+three after a delivered report, the router alive. The rule — not connected and no Wi-Fi event for
+5 minutes — counted from the driver's last event, and a steady link has none for hours; so when
+the watchdog forced a reconnect and the driver said nothing of the disconnect at once (it holds
+such events back while it shares the radio), the next check 5 s later restarted the hub. Since
+0.2.7 the 5 minutes run from the later of the last event and the moment the hub itself took the
+link for lost.
 
 The connection is kept between requests. The internet drops such connections whenever it likes
 (measured 2026-11-18 at a home with a busy line: several times an hour, and a PC next to the hub
@@ -194,9 +242,26 @@ by itself does it many times a day) and a weak signal. Since 0.2.5:
   a power cut;
 - the watchdog (`main/watch.c`) stays behind all that.
 
+On its very first start (0.2.7) a hub forms its Zigbee network **before** it connects Wi-Fi — up
+to 20 s; a network restored after a restart is up within a second. Forming one begins with an
+energy scan of the channels, and on ESP-IDF 5.5.6 a scan that Wi-Fi interrupts never ends: the
+driver does not enable the interrupt for that case and the ESP32-C6 Zigbee library has no handler
+for it either, so the radio stays «scanning» for good. Found 2026-11-27 on a new hub, the first one
+the product firmware ever had to form a network for (the bench's first hub got its network from an
+earlier test firmware without Wi-Fi): Wi-Fi and reports worked, but no network after an hour — the
+radio stuck in its ED state, one ED scan broken by coexistence. Every hub fresh from the factory
+would have been like that. A hub whose network is not up 3 minutes after the start now goes back
+to its setup page (`why`: `Zigbee did not start`; see Provisioning).
+
+After a start the hub does not know the mains until the plug answers, and it calls it off only
+after the alert delay of the plug's own silence (Wi-Fi's hold taken off), as for any silence. It
+used to take 10 s from the start, shorter than a plug needs to find its restarted coordinator
+again: on 2026-11-27 the first answer came 10.5 s after Wi-Fi let go of the radio, and the core
+would have told every subscriber of an outage that was not one.
+
 The core keeps the `wifi` block in `hub_health`: a row for every change of its counters or channel
-and at least every 10 minutes. «Мої будинки» shows the signal and says when it is weak (below
-−75 dBm).
+and at least every 10 minutes — since 0.2.7 with `radio`, the Zigbee channel and where the
+requests broke. «Мої будинки» shows the signal and says when it is weak (below −75 dBm).
 
 ## Response
 
@@ -212,6 +277,12 @@ has already moved past (replays).
 - `plug.mains` / `events` → the site's power, at the times the hub measured.
 - The hub silent for 2 min → an admin alert only: on a UPS its silence means no internet (or a dead
   hub), not an outage.
+- The hub silent for 10 min (`unknownAfterMs` in sites.yaml) → the site stops showing the hub's
+  last word: its power is `unknown` since the last report (`noLink` in the API; the site, the
+  widget and `/status` say «немає зв'язку з будинком»). No power event, no notice to subscribers.
+  The next report brings the hub's verdict back, and the changes it kept through the silence are
+  recorded and announced at their real times as always. After a restart of the core both silences
+  count from its start, not through its downtime; one already told before the restart stays told.
 - The hub back with a new `boot` and `rst` = `poweron`/`brownout` → the hub itself lost power (no
   UPS, or the UPS ran out): if the light was on, it went off around the hub's last request
   (approximate), and came back when the plug first answered after the boot.
@@ -224,11 +295,37 @@ has already moved past (replays).
 ## Updates
 
 Firmware with `ota` in its reports can be updated over the air. CI publishes the GitHub release
-`hub-v<version>` (`firmware/hub/version.txt`); the core mirrors it (only an ESP32-C6
-`svitlo4u_hub` image whose embedded version is the tag's and whose bytes match the release
-digest) into its cache and the R2 bucket. When a hub should take a version (sites.yaml
-`firmware`: `latest` upgrades only, a pinned version also downgrades, `off`) and the moment is
-safe — the light is on, no events wait, the hub is not busy with another update — the reply says:
+`hub-v<version>` (`firmware/hub/version.txt`) with two builds of it — the production one
+(`svitlo4u_hub.bin`) and the debug one for the hub kept at the bench (`svitlo4u_hub_debug.bin`,
+firmware/hub/README.md → Builds). The core mirrors both (only an ESP32-C6 image of that project
+whose embedded version is the tag's and whose bytes match the release digest) into its cache and
+the R2 bucket, and offers a hub only the build it runs (`build` in its reports; none said means
+`prod`, firmware before 0.2.7). A build the core does not know is offered nothing, and the hub
+itself refuses an image of another project: an image never reaches a board it cannot run on.
+
+**Stable and test releases.** A release is stable — every hub takes it — or a test one: a GitHub
+pre-release, made when `firmware/hub/channel.txt` says `test`. A test release reaches only the
+hubs the admin put on test releases; when it has proved itself, `channel.txt` back to `stable`
+(the same version) makes the release stable and every hub takes it. In the core's cache a test
+image is `hub-<version>.test.bin`: after a restart the core knows it before it asks GitHub again.
+
+**Which firmware a hub gets** is its own row's `firmware` (table `hubs`; a sites.yaml hub starts
+with its `firmware`, a bench hub with `latest`):
+
+- `latest` — the newest stable release, upgrades only (the default);
+- `test` — the newest release, test ones included, upgrades only: the hubs that try a version
+  before the rest (the bench's hub first, then whichever owner agrees to);
+- `x.y.z` — exactly that version, a test one too, also a downgrade (to take a hub back at once);
+- `off` — no updates.
+
+The admin sets it in the admin chat: `/firmware <hub> stable|test|off|x.y.z`; `/firmware` alone
+lists the releases and every hub — what it last said it runs (`hubs.fw`, `hubs.build`,
+`hubs.seen_at`, a hub without a building too) and what it gets. `cli/hub.ts firmware` does the
+same at the bench. A hub moved from `test` back to `latest` stays on the newer test version until a
+newer stable one; pin a version to take it back at once.
+
+When a hub should take a version and the moment is safe — the light is on, no events wait, the hub
+is not busy with another update — the reply says:
 
 ```json
 {
@@ -294,3 +391,11 @@ access point and a Zigbee network at once, so the hub has two modes and restarts
 - **normal** — home Wi-Fi, Zigbee and reports, no access point. «Під'єднати розетку» on the page
   restarts into it with pairing open for 180 s (also a short BOOT press); the device that joins
   becomes the plug.
+
+A start that ends with no plug sends the hub back to the setup page by itself (0.2.7), so the
+person begins again with Wi-Fi and tries the whole way once more: no Zigbee network 3 minutes after
+the start (`Zigbee did not start`), or the search the start opened for a plug — a hub without one,
+or «Під'єднати розетку» — closed with none (`no plug found`). The saved Wi-Fi stays (the page shows
+it connected and can change it), and the page says why the hub is back. Nobody comes: a page whose
+home Wi-Fi works returns the hub to work by itself after 15 minutes, and the next start tries
+again.

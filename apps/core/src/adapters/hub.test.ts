@@ -106,6 +106,8 @@ describe("hub verifier", () => {
         off: false,
         saved: true,
         rssi: -36,
+        radio: null,
+        failed: null,
       },
       {
         up: 21,
@@ -122,12 +124,59 @@ describe("hub verifier", () => {
         off: true,
         saved: false,
         rssi: null,
+        radio: null,
+        failed: null,
       },
     ]);
 
     // firmware before 0.2.6 says none of it; a strange journal costs nothing
     const old = verify(new HubVerifier([device]), body({ silences: "many" }));
     expect(old.ok && [old.event.why, old.event.silences]).toEqual([null, []]);
+  });
+
+  it("takes the Zigbee channel, the radio's counters and where requests broke (0.2.7)", () => {
+    const raw = body({
+      plug: { paired: true, mains: "on", since: 0.6, voltage: 228.4, rssi: -22, delay: 55, ch: 20 },
+      wifi: { rssi: -16, ch: 9, drops: 1, lost: 2, redone: 3, errConn: 4, errSend: 0, errWait: 1 },
+      radio: { noack: 120, ackCoex: 7, rxCoex: 31, busy: 2, crc: 400 },
+      silences: [
+        {
+          up: 12.5,
+          len: 23.7,
+          end: "read",
+          noack: 9,
+          ackCoex: 3,
+          rxCoex: 14,
+          busy: 60,
+          crc: 250,
+          stNoack: 5,
+          stBusy: 12,
+          stOther: 1,
+          stLast: 208,
+        },
+      ],
+    });
+    const result = verify(new HubVerifier([device]), raw);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.event).toMatchObject({
+      alertDelay: 55,
+      zbChannel: 20,
+      radio: { noack: 120, ackCoex: 7, rxCoex: 31, busy: 2, crc: 400 },
+    });
+    expect(result.event.wifi?.errors).toEqual({ conn: 4, send: 0, wait: 1 });
+    expect(result.event.silences[0]).toMatchObject({
+      radio: { noack: 9, ackCoex: 3, rxCoex: 14, busy: 60, crc: 250 },
+      failed: { noack: 5, busy: 12, other: 1, last: 208 },
+    });
+
+    // firmware before 0.2.7 says none of it
+    const old = verify(new HubVerifier([device]), body({ wifi: { rssi: -60, drops: 0 } }));
+    expect(old.ok && [old.event.zbChannel, old.event.radio, old.event.wifi?.errors]).toEqual([
+      null,
+      null,
+      null,
+    ]);
   });
 
   it("rejects a wrong or missing signature and unknown devices", () => {
@@ -151,6 +200,21 @@ describe("hub verifier", () => {
     expect(verify(v, body({ seq: 6 })).ok).toBe(true);
     expect(verify(v, body({ boot: "aaaa", seq: 0 })).ok).toBe(true);
     expect(verify(v, body({ seq: 7 }))).toMatchObject({ reason: "replay" });
+  });
+
+  it("tells the hub's build: production when it says none (before 0.2.7), none when unknown", () => {
+    const build = (fields: Record<string, unknown>) => {
+      const result = verify(new HubVerifier([device]), body(fields));
+      return result.ok ? result.event.build : "rejected";
+    };
+    expect(build({})).toBe("prod");
+    expect(build({ build: "prod" })).toBe("prod");
+    expect(build({ build: "debug" })).toBe("debug");
+    expect(build({ build: "rehearsal" })).toBe("rehearsal");
+    expect(build({ build: "secure" })).toBe("secure");
+    // a build of a later firmware this core does not know: answered, but offered nothing
+    expect(build({ build: "zigbee-only" })).toBeNull();
+    expect(build({ build: 7 })).toBeNull();
   });
 
   it("rejects malformed reports even when signed", () => {

@@ -1,19 +1,8 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
-import {
-  type AddressItem,
-  type AddressLookup,
-  type AddressPick,
-  ApiError,
-  api,
-  type Me,
-} from "./api.ts";
+import { AddressSearch, debounced } from "./AddressSearch.tsx";
+import { type AddressLookup, type AddressPick, ApiError, api, type Me } from "./api.ts";
 import { inMiniApp } from "./telegram.ts";
 import { BackLink, Header, Icon } from "./ui.tsx";
-
-/** The search waits for a pause in typing. */
-const DEBOUNCE_MS = 300;
-/** YASNO lists this many houses of a street before a number is typed. */
-const FIRST_HOUSES = 20;
 
 /**
  * «Знайти мій будинок» (#/add): any Kyiv address from YASNO's search — the street, the house. Where
@@ -22,12 +11,7 @@ const FIRST_HOUSES = 20;
  */
 export function AddScreen() {
   const [me, setMe] = useState<Me | null>(null);
-  const [streetText, setStreetText] = useState("");
-  const [streets, setStreets] = useState<AddressItem[] | null>(null);
-  const [street, setStreet] = useState<AddressItem | null>(null);
-  const [houseText, setHouseText] = useState("");
-  const [houses, setHouses] = useState<AddressItem[] | null>(null);
-  const [house, setHouse] = useState<AddressItem | null>(null);
+  const [pick, setPick] = useState<AddressPick | null>(null);
   const [found, setFound] = useState<AddressLookup | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -35,63 +19,13 @@ export function AddScreen() {
     if (inMiniApp()) api.me().then(setMe, (e: unknown) => console.error(e));
   }, []);
 
-  // Streets as the person types.
-  useEffect(() => {
-    const text = streetText.trim();
-    if (street || text.length < 2) {
-      setStreets(null);
-      return;
-    }
-    return debounced(
-      DEBOUNCE_MS,
-      (signal) =>
-        api.streets(text, signal).then((r) => {
-          setStreets(r.streets);
-          setFailed(false);
-        }),
-      setFailed,
-    );
-  }, [streetText, street]);
-
-  // The street's houses: the first ones at once, then by the number typed.
-  useEffect(() => {
-    if (!street || house) {
-      setHouses(null);
-      return;
-    }
-    return debounced(
-      houseText.trim() ? DEBOUNCE_MS : 0,
-      (signal) =>
-        api.houses(street.id, houseText, signal).then((r) => {
-          setHouses(r.houses);
-          setFailed(false);
-        }),
-      setFailed,
-    );
-  }, [street, houseText, house]);
-
   // What is at the address.
   useEffect(() => {
     setFound(null);
-    if (!street || !house) return;
-    return debounced(
-      0,
-      (signal) => api.lookup(street.id, house.id, signal).then(setFound),
-      setFailed,
-    );
-  }, [street, house]);
-
-  const pick: AddressPick | null =
-    street && house
-      ? { street: street.id, house: house.id, streetName: street.name, houseName: house.name }
-      : null;
-
-  // What a screen reader hears as the results change.
-  const status = streets
-    ? `Вулиць знайдено: ${streets.length}`
-    : houses
-      ? `Будинків знайдено: ${houses.length}`
-      : "";
+    setFailed(false);
+    if (!pick) return;
+    return debounced(0, (signal) => api.lookup(pick, signal).then(setFound), setFailed);
+  }, [pick]);
 
   return (
     <main className="screen">
@@ -100,108 +34,7 @@ export function AddScreen() {
       </Header>
       <h1 className="title">Знайти мій будинок</h1>
 
-      <section className="card" aria-label="Адреса">
-        {street ? (
-          <>
-            <span className="small-label">Адреса</span>
-            <div className="picked">
-              <span>
-                {street.name}
-                {house ? `, ${house.name}` : ""}
-              </span>
-              <button
-                className="button"
-                data-kind="quiet"
-                type="button"
-                aria-label={house ? "Змінити будинок" : "Змінити вулицю"}
-                onClick={() => {
-                  if (house) {
-                    setHouse(null);
-                    setHouseText("");
-                  } else setStreet(null);
-                }}
-              >
-                Змінити
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <label className="field-label">
-              <span className="small-label">Вулиця в Києві</span>
-              <input
-                className="field"
-                type="search"
-                enterKeyHint="search"
-                placeholder="Наприклад, Хрещатик"
-                value={streetText}
-                maxLength={60}
-                onChange={(e) => setStreetText(e.target.value)}
-                // biome-ignore lint/a11y/noAutofocus: the screen is this one field
-                autoFocus
-              />
-            </label>
-            {streets?.length === 0 && (
-              <p className="muted hub-note">
-                Такої вулиці не знайшли. Спробуйте лише назву, без «вул.».
-              </p>
-            )}
-            {streets && streets.length > 0 && (
-              <div className="pick-list">
-                {streets.map((s) => (
-                  <button className="pick" type="button" key={s.id} onClick={() => setStreet(s)}>
-                    {s.name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-
-        {street && !house && (
-          <>
-            <label className="field-label">
-              <span className="small-label">Номер будинку</span>
-              <input
-                className="field"
-                type="search"
-                enterKeyHint="search"
-                placeholder="Наприклад, 12А"
-                value={houseText}
-                maxLength={20}
-                onChange={(e) => setHouseText(e.target.value)}
-                // biome-ignore lint/a11y/noAutofocus: the next field of the address
-                autoFocus
-              />
-            </label>
-            {houses?.length === 0 && (
-              <p className="muted hub-note">
-                Такого номера не знайшли. Спробуйте інакше: «12А», «5/7».
-              </p>
-            )}
-            {houses && houses.length >= FIRST_HOUSES && !houseText.trim() && (
-              <p className="muted hub-note">Це не всі будинки. Не бачите свій — введіть номер.</p>
-            )}
-            {houses && houses.length > 0 && (
-              <div className="pick-list houses">
-                {houses.map((h) => (
-                  <button className="pick" type="button" key={h.id} onClick={() => setHouse(h)}>
-                    {h.name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-        <p className="sr-only" aria-live="polite">
-          {status}
-        </p>
-        {failed && (
-          <p className="warn-line" role="alert">
-            Пошук адрес зараз не відповідає. Спробуйте трохи згодом.
-          </p>
-        )}
-      </section>
+      <AddressSearch onPick={setPick} failed={failed} />
 
       {pick && found?.site && (
         <FoundCard site={found.site} group={found.group} me={me} onChange={setMe} />
@@ -214,6 +47,27 @@ export function AddScreen() {
           me={me}
           onAttached={(site) => setFound({ ...found, site })}
         />
+      )}
+      {me?.admin && (
+        <section className="mine-group" aria-labelledby="add-admin">
+          <h2 className="small-label" id="add-admin">
+            Адмін
+          </h2>
+          <div className="mine-list" data-indent="chat">
+            <a className="mine-open mine-row" href="#/addresses">
+              <span className="mine-tile" data-size="sm" aria-hidden="true">
+                <Icon name="pin" color="var(--muted)" />
+              </span>
+              <span className="mine-text">
+                <span className="mine-name">Адреси будинків</span>
+                <span className="mine-line">За якими адресами пошук знаходить будинки</span>
+              </span>
+              <span className="mine-chevron" aria-hidden="true">
+                <Icon name="chevron" color="var(--muted)" />
+              </span>
+            </a>
+          </div>
+        </section>
       )}
     </main>
   );
@@ -506,24 +360,4 @@ function AttachAddress({
       )}
     </div>
   );
-}
-
-/** Runs `job` after `ms` unless the effect is cleaned up first; returns the cleanup. */
-function debounced(
-  ms: number,
-  job: (signal: AbortSignal) => Promise<unknown>,
-  onFailed: (failed: boolean) => void,
-): () => void {
-  const ctrl = new AbortController();
-  const timer = window.setTimeout(() => {
-    job(ctrl.signal).catch((e: unknown) => {
-      if (ctrl.signal.aborted) return;
-      console.error(e);
-      onFailed(true);
-    });
-  }, ms);
-  return () => {
-    window.clearTimeout(timer);
-    ctrl.abort();
-  };
 }

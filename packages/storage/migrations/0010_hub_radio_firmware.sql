@@ -1,0 +1,21 @@
+ALTER TABLE `hub_health` ADD `zb_channel` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `radio_noack` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `radio_ack_coex` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `radio_rx_coex` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `radio_busy` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `radio_crc` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `err_conn` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `err_send` integer;--> statement-breakpoint
+ALTER TABLE `hub_health` ADD `err_wait` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `radio_noack` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `radio_ack_coex` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `radio_rx_coex` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `radio_busy` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `radio_crc` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `st_noack` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `st_busy` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `st_other` integer;--> statement-breakpoint
+ALTER TABLE `hub_silences` ADD `st_last` integer;--> statement-breakpoint
+ALTER TABLE `hubs` ADD `fw` text;--> statement-breakpoint
+ALTER TABLE `hubs` ADD `build` text;--> statement-breakpoint
+ALTER TABLE `hubs` ADD `seen_at` integer;

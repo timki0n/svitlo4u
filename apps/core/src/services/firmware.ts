@@ -1,23 +1,42 @@
 /**
  * Hub firmware updates (docs/hub-protocol.md → Updates).
  *
- * CI builds `firmware/hub` and publishes GitHub releases `hub-v<x.y.z>` with `svitlo4u_hub.bin`.
- * The core mirrors them into a local cache — only an ESP32-C6 image of svitlo4u_hub whose embedded
- * version is the tag's and whose bytes match the release digest — and, with R2 configured, into
- * `<prefix>firmware/hub/`. A hub gets the offer in the reply to its report (the route signs it) and
- * downloads the image from a short-lived presigned R2 URL, or from the core itself without R2.
+ * CI builds `firmware/hub` and publishes GitHub releases `hub-v<x.y.z>` with `svitlo4u_hub.bin`
+ * (the production build) and `svitlo4u_hub_debug.bin` (the debug one, for the hub kept at the
+ * bench). A release is stable, or a test one (a GitHub pre-release): the hubs whose policy is
+ * "test" take it first, the rest only once it is made stable. The core mirrors the releases into
+ * a local cache — only an ESP32-C6 image of that build's project whose embedded version is the
+ * tag's and whose bytes match the release digest — and, with R2 configured, into
+ * `<prefix>firmware/hub/`. A hub gets the offer in the reply to its report (the route signs it) —
+ * always of the build it runs — and downloads the image from a short-lived presigned R2 URL, or
+ * from the core itself without R2.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { AwsClient } from "aws4fetch";
 import type { FastifyInstance } from "fastify";
-import type { HubFirmwareOffer, HubReportEvent } from "../adapters/hub.ts";
+import {
+  HUB_BUILDS,
+  type HubBuild,
+  type HubFirmwareOffer,
+  type HubReportEvent,
+} from "../adapters/hub.ts";
 import type { Clock, Timer } from "../runtime/clock.ts";
 import type { BackupConfig } from "./backup.ts";
 
-export const HUB_PROJECT = "svitlo4u_hub";
+export type { HubBuild } from "../adapters/hub.ts";
+
+/** The project name inside the image of each build (the hub takes only an image of its own). */
+export const HUB_PROJECTS: Record<HubBuild, string> = {
+  prod: "svitlo4u_hub",
+  debug: "svitlo4u_hub_debug",
+  rehearsal: "svitlo4u_hub_rehearsal",
+  secure: "svitlo4u_hub_secure",
+};
+export const HUB_PROJECT = HUB_PROJECTS.prod;
 export const HUB_ASSET = "svitlo4u_hub.bin";
+const assetOf = (build: HubBuild) => `${HUB_PROJECTS[build]}.bin`;
 export const HUB_TAG_PREFIX = "hub-v";
 const DEFAULT_REPO = "timki0n/svitlo4u";
 const ESP32C6_CHIP_ID = 13;
@@ -25,15 +44,49 @@ const ESP32C6_CHIP_ID = 13;
 const MAX_IMAGE = 0x1d0000;
 const POLL_MS = 30 * 60_000;
 const URL_TTL_S = 15 * 60;
-const FILE = /^hub-(\d{1,4}\.\d{1,4}\.\d{1,4})\.bin$/;
 
-/** "latest", "off" or a pinned "x.y.z" (sites.yaml → hub device → firmware). */
+/**
+ * A release is stable (every hub takes it) or a test one (only the hubs that try versions first).
+ * In the cache a test image is `….test.bin`: the channel is known from the first moment after a
+ * restart, before GitHub is asked again.
+ */
+export type FirmwareChannel = "stable" | "test";
+const FILE = /^hub-(?:(debug|rehearsal|secure)-)?(\d{1,4}\.\d{1,4}\.\d{1,4})(\.test)?\.bin$/;
+const fileOf = (build: HubBuild, version: string, channel: FirmwareChannel) =>
+  `hub-${build === "prod" ? "" : `${build}-`}${version}${channel === "test" ? ".test" : ""}.bin`;
+const keyOf = (build: HubBuild, version: string) => `${build} ${version}`;
+
+/** A cache file's build, version and channel; null for anything else. */
+function parseFile(
+  name: string,
+): { build: HubBuild; version: string; channel: FirmwareChannel } | null {
+  const m = FILE.exec(name);
+  if (!m?.[2]) return null;
+  return {
+    build: (m[1] as HubBuild | undefined) ?? "prod",
+    version: m[2],
+    channel: m[3] ? "test" : "stable",
+  };
+}
+
+/**
+ * Which firmware a hub gets: "latest" (the newest stable release, upgrades only), "test" (the
+ * newest release, test ones included, upgrades only), a pinned "x.y.z" (also a downgrade) or
+ * "off". Kept per hub (hubs.firmware, `/firmware` in the bot); sites.yaml gives a hub its first.
+ */
 export type FirmwarePolicy = string;
 
-export type FirmwareImage = { version: string; size: number; sha256: string; file: string };
+export type FirmwareImage = {
+  build: HubBuild;
+  version: string;
+  channel: FirmwareChannel;
+  size: number;
+  sha256: string;
+  file: string;
+};
 
 export type FirmwareConfig = {
-  /** Local cache; images put here by hand (`hub-x.y.z.bin`) count too. */
+  /** Local cache; images put here by hand (`hub-x.y.z.bin`, `hub-debug-x.y.z.bin`) count too. */
   dir: string;
   /** GitHub "owner/name" with the releases; null = only the local cache. */
   repo: string | null;
@@ -77,31 +130,37 @@ export function inspectHubImage(
   return { chip: b.readUInt16LE(12), version: text(48), project: text(80) };
 }
 
-/** Why the image is not hub firmware `version`, or null when it is. */
-export function checkHubImage(image: Uint8Array, version: string): string | null {
+/** Why the image is not hub firmware `version` of that build, or null when it is. */
+export function checkHubImage(
+  image: Uint8Array,
+  version: string,
+  build: HubBuild = "prod",
+): string | null {
   if (image.length > MAX_IMAGE) return `too big (${image.length} bytes)`;
   const info = inspectHubImage(image);
   if (!info) return "not an ESP app image";
   if (info.chip !== ESP32C6_CHIP_ID) return `chip ${info.chip}, not ESP32-C6`;
-  if (info.project !== HUB_PROJECT) return `project ${info.project}`;
+  if (info.project !== HUB_PROJECTS[build]) return `project ${info.project}`;
   if (info.version !== version) return `version ${info.version} inside`;
   return null;
 }
 
 /**
- * Which version a hub on `current` should take: "latest" upgrades only, a pin also downgrades,
- * and a version the hub rolled back is never offered again.
+ * Which version a hub on `current` should take (see FirmwarePolicy) from the `stable` and `test`
+ * releases of its build. A version the hub rolled back is never offered again.
  */
 export function pickHubFirmware(
   policy: FirmwarePolicy,
   current: string | null,
-  available: readonly string[],
+  stable: readonly string[],
   rejected: string | null,
+  test: readonly string[] = [],
 ): string | null {
   if (policy === "off") return null;
-  const candidates = available.filter((v) => v !== current && v !== rejected);
-  if (policy !== "latest") return candidates.includes(policy) ? policy : null;
-  const best = [...candidates].sort(compareVersions).at(-1);
+  const usable = (list: readonly string[]) => list.filter((v) => v !== current && v !== rejected);
+  if (parseVersion(policy)) return usable([...stable, ...test]).includes(policy) ? policy : null;
+  const pool = policy === "latest" ? stable : policy === "test" ? [...stable, ...test] : [];
+  const best = usable(pool).sort(compareVersions).at(-1);
   if (!best) return null;
   return !parseVersion(current) || compareVersions(best, current as string) > 0 ? best : null;
 }
@@ -111,10 +170,11 @@ const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest("h
 export class FirmwareService {
   private readonly deps: FirmwareDeps & { fetch: (request: Request) => Promise<Response> };
   private readonly aws: AwsClient | null;
+  /** By build and version (`keyOf`). */
   private readonly images = new Map<string, FirmwareImage>();
-  /** Versions known to be in R2 (checked once per core run). */
+  /** Images known to be in R2 (checked once per core run). */
   private readonly uploaded = new Set<string>();
-  /** Releases that failed the checks (not downloaded again until a restart). */
+  /** Release assets that failed the checks (not downloaded again until a restart). */
   private readonly skipped = new Set<string>();
   private timer: Timer | null = null;
   private refreshing: Promise<void> | null = null;
@@ -151,12 +211,25 @@ export class FirmwareService {
     this.timer = null;
   }
 
-  versions(): string[] {
-    return [...this.images.keys()].sort(compareVersions);
+  /** The versions of a build, of one channel or of both. */
+  versions(build: HubBuild = "prod", channel?: FirmwareChannel): string[] {
+    return [...this.images.values()]
+      .filter((i) => i.build === build && (channel === undefined || i.channel === channel))
+      .map((i) => i.version)
+      .sort(compareVersions);
   }
 
-  image(version: string): FirmwareImage | undefined {
-    return this.images.get(version);
+  image(version: string, build: HubBuild = "prod"): FirmwareImage | undefined {
+    return this.images.get(keyOf(build, version));
+  }
+
+  /** Every image the core can offer, by version (for the admin's /firmware). */
+  catalog(): FirmwareImage[] {
+    return [...this.images.values()].sort(
+      (a, b) =>
+        compareVersions(a.version, b.version) ||
+        HUB_BUILDS.indexOf(a.build) - HUB_BUILDS.indexOf(b.build),
+    );
   }
 
   /** The releases → the cache → R2. Concurrent calls share the run; errors land in `status`. */
@@ -173,10 +246,20 @@ export class FirmwareService {
     if (!ota || ota.state === "downloading" || ota.state === "ready") return null;
     // Not while the light is off or events wait: the restart would blur them.
     if (event.mains === "off" || event.events.length > 0) return null;
-    const version = pickHubFirmware(policy, event.fw, this.versions(), ota.rejected);
-    const image = version ? this.images.get(version) : undefined;
+    // Only the build the hub runs: a debug image never reaches someone's home, nor the reverse;
+    // a build this core does not know gets nothing.
+    const build = event.build;
+    if (!build) return null;
+    const version = pickHubFirmware(
+      policy,
+      event.fw,
+      this.versions(build, "stable"),
+      ota.rejected,
+      this.versions(build, "test"),
+    );
+    const image = version ? this.image(version, build) : undefined;
     if (!version || !image) return null;
-    return { version, url: await this.url(version), size: image.size, sha256: image.sha256 };
+    return { version, url: await this.url(image), size: image.size, sha256: image.sha256 };
   }
 
   /** Reads the cache directory. */
@@ -184,16 +267,21 @@ export class FirmwareService {
     const { dir } = this.deps.config;
     mkdirSync(dir, { recursive: true });
     for (const name of readdirSync(dir)) {
-      const version = FILE.exec(name)?.[1];
-      if (!version || this.images.has(version)) continue;
+      const parsed = parseFile(name);
+      if (!parsed || this.images.has(keyOf(parsed.build, parsed.version))) continue;
       const file = join(dir, name);
       const data = readFileSync(file);
-      const problem = checkHubImage(data, version);
+      const problem = checkHubImage(data, parsed.version, parsed.build);
       if (problem) {
         this.deps.log?.warn({ file: name, problem }, "firmware file ignored");
         continue;
       }
-      this.images.set(version, { version, size: data.length, sha256: sha256(data), file });
+      this.images.set(keyOf(parsed.build, parsed.version), {
+        ...parsed,
+        size: data.length,
+        sha256: sha256(data),
+        file,
+      });
     }
   }
 
@@ -211,6 +299,18 @@ export class FirmwareService {
     }
   }
 
+  /** A release made stable (or back a test one) after the core took its images. */
+  private moveTo(image: FirmwareImage, channel: FirmwareChannel): void {
+    const file = join(this.deps.config.dir, fileOf(image.build, image.version, channel));
+    renameSync(image.file, file);
+    image.file = file;
+    image.channel = channel;
+    this.deps.log?.info(
+      { version: image.version, build: image.build, channel },
+      "hub firmware channel changed",
+    );
+  }
+
   private async mirrorReleases(repo: string): Promise<void> {
     const headers = { accept: "application/vnd.github+json", "user-agent": "svitlo4u-core" };
     const response = await this.deps.fetch(
@@ -222,50 +322,65 @@ export class FirmwareService {
       const r = release as Record<string, unknown>;
       const tag = typeof r.tag_name === "string" ? r.tag_name : "";
       const version = tag.startsWith(HUB_TAG_PREFIX) ? tag.slice(HUB_TAG_PREFIX.length) : null;
-      if (!version || !parseVersion(version) || r.draft || r.prerelease) continue;
-      if (this.images.has(version) || this.skipped.has(tag)) continue;
+      if (!version || !parseVersion(version) || r.draft) continue;
+      const channel: FirmwareChannel = r.prerelease ? "test" : "stable";
       const assets = Array.isArray(r.assets) ? (r.assets as Record<string, unknown>[]) : [];
-      const asset = assets.find((a) => a.name === HUB_ASSET);
-      if (!asset || typeof asset.browser_download_url !== "string") continue;
+      for (const build of HUB_BUILDS) {
+        const key = keyOf(build, version);
+        const known = this.images.get(key);
+        if (known) {
+          if (known.channel !== channel) this.moveTo(known, channel);
+          continue;
+        }
+        if (this.skipped.has(key)) continue;
+        const asset = assets.find((a) => a.name === assetOf(build));
+        if (!asset || typeof asset.browser_download_url !== "string") continue;
 
-      const download = await this.deps.fetch(
-        new Request(asset.browser_download_url, { headers: { "user-agent": "svitlo4u-core" } }),
-      );
-      if (!download.ok) throw new Error(`${tag}: download HTTP ${download.status}`);
-      const data = new Uint8Array(await download.arrayBuffer());
-      const hash = sha256(data);
-      const digest = typeof asset.digest === "string" ? asset.digest.replace(/^sha256:/, "") : null;
-      const problem =
-        data.length !== asset.size
-          ? `size ${data.length}, the release says ${String(asset.size)}`
-          : digest && digest !== hash
-            ? "sha256 differs from the release digest"
-            : checkHubImage(data, version);
-      if (problem) {
-        this.skipped.add(tag);
-        this.deps.log?.warn({ tag, problem }, "firmware release ignored");
-        continue;
+        const download = await this.deps.fetch(
+          new Request(asset.browser_download_url, { headers: { "user-agent": "svitlo4u-core" } }),
+        );
+        if (!download.ok) throw new Error(`${tag}: download HTTP ${download.status}`);
+        const data = new Uint8Array(await download.arrayBuffer());
+        const hash = sha256(data);
+        const digest =
+          typeof asset.digest === "string" ? asset.digest.replace(/^sha256:/, "") : null;
+        const problem =
+          data.length !== asset.size
+            ? `size ${data.length}, the release says ${String(asset.size)}`
+            : digest && digest !== hash
+              ? "sha256 differs from the release digest"
+              : checkHubImage(data, version, build);
+        if (problem) {
+          this.skipped.add(key);
+          this.deps.log?.warn({ tag, build, problem }, "firmware release ignored");
+          continue;
+        }
+        const file = join(this.deps.config.dir, fileOf(build, version, channel));
+        writeFileSync(`${file}.tmp`, data);
+        renameSync(`${file}.tmp`, file);
+        this.images.set(key, { build, version, channel, size: data.length, sha256: hash, file });
+        this.deps.log?.info(
+          { version, build, channel, size: data.length, sha256: hash },
+          "hub firmware mirrored",
+        );
       }
-      const file = join(this.deps.config.dir, `hub-${version}.bin`);
-      writeFileSync(`${file}.tmp`, data);
-      renameSync(`${file}.tmp`, file);
-      this.images.set(version, { version, size: data.length, sha256: hash, file });
-      this.deps.log?.info({ version, size: data.length, sha256: hash }, "hub firmware mirrored");
     }
   }
 
-  private objectUrl(version: string): string {
+  private objectUrl(image: FirmwareImage): string {
     const s3 = this.deps.config.s3 as NonNullable<FirmwareConfig["s3"]>;
-    const key = `${s3.prefix}firmware/hub/${HUB_ASSET.replace(".bin", `-${version}.bin`)}`;
+    const name = assetOf(image.build).replace(".bin", `-${image.version}.bin`);
+    const key = `${s3.prefix}firmware/hub/${name}`;
     return `${s3.endpoint.replace(/\/+$/, "")}/${s3.bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
   }
 
   private async upload(image: FirmwareImage): Promise<void> {
-    if (!this.aws || this.uploaded.has(image.version)) return;
-    const url = this.objectUrl(image.version);
+    const key = keyOf(image.build, image.version);
+    if (!this.aws || this.uploaded.has(key)) return;
+    const url = this.objectUrl(image);
     const head = await this.deps.fetch(await this.aws.sign(url, { method: "HEAD" }));
     if (head.ok && Number(head.headers.get("content-length")) === image.size) {
-      this.uploaded.add(image.version);
+      this.uploaded.add(key);
       return;
     }
     const put = await this.deps.fetch(
@@ -276,14 +391,17 @@ export class FirmwareService {
       }),
     );
     if (!put.ok) throw new Error(`upload of ${image.version}: HTTP ${put.status}`);
-    this.uploaded.add(image.version);
-    this.deps.log?.info({ version: image.version }, "hub firmware uploaded to R2");
+    this.uploaded.add(key);
+    this.deps.log?.info(
+      { version: image.version, build: image.build },
+      "hub firmware uploaded to R2",
+    );
   }
 
   /** A presigned R2 URL, or the core's own path (the hub puts its report server in front). */
-  private async url(version: string): Promise<string> {
-    if (this.aws && this.uploaded.has(version)) {
-      const url = new URL(this.objectUrl(version));
+  private async url(image: FirmwareImage): Promise<string> {
+    if (this.aws && this.uploaded.has(keyOf(image.build, image.version))) {
+      const url = new URL(this.objectUrl(image));
       url.searchParams.set("X-Amz-Expires", String(URL_TTL_S));
       const signed = await this.aws.sign(url.toString(), {
         method: "GET",
@@ -291,15 +409,15 @@ export class FirmwareService {
       });
       return signed.url;
     }
-    return `/iot/hub/firmware/hub-${version}.bin`;
+    return `/iot/hub/firmware/${basename(image.file)}`;
   }
 }
 
-/** GET /iot/hub/firmware/hub-x.y.z.bin — the images themselves are public (an open-source build). */
+/** GET /iot/hub/firmware/hub[-<build>]-x.y.z[.test].bin — the images are public (open source). */
 export function registerFirmwareRoute(app: FastifyInstance, firmware: FirmwareService): void {
   app.get<{ Params: { name: string } }>("/iot/hub/firmware/:name", async (request, reply) => {
-    const version = FILE.exec(request.params.name)?.[1];
-    const image = version ? firmware.image(version) : undefined;
+    const parsed = parseFile(request.params.name);
+    const image = parsed ? firmware.image(parsed.version, parsed.build) : undefined;
     if (!image) return reply.code(404).send({ ok: false });
     return reply
       .header("content-type", "application/octet-stream")

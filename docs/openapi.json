@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "svitlo4u API",
-    "version": "1.6.0",
+    "version": "1.8.0",
     "description": "Power state, outage schedules and analytics. Instants are Unix ms, dates are local YYYY-MM-DD in the site's time zone, durations are ms. Responses are not cached."
   },
   "servers": [
@@ -296,7 +296,37 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Start of the current power state"
+                      "description": "Start of the current power state; with `noLink`: when the building was last heard"
+                    },
+                    "noLink": {
+                      "type": "boolean",
+                      "description": "true: `power` is unknown because the building has not been heard since `since` (its hub is without internet or off) — the light there may be on or off. false with `power` unknown: nothing was heard from the building yet (`since` is null)"
+                    },
+                    "maintenance": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "since": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            },
+                            "until": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            }
+                          },
+                          "required": [
+                            "since",
+                            "until"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "«Обслуговування»: the building's owner (or the admin) works on its hub or plug until `until`. Nothing is recorded or announced meanwhile; `power` and `since` are as they were when it began. Show «Обслуговування» instead of the light. At the end the light comes from the hub again (a change is announced like any other)"
                     },
                     "hint": {
                       "anyOf": [
@@ -317,7 +347,7 @@
                             "html"
                           ],
                           "additionalProperties": false,
-                          "description": "Plan hint for the current state: when power returns / when the next outage is"
+                          "description": "Plan hint for the current state: when power returns / when the next outage is; with the power unknown: what the schedule says, nothing about the light itself"
                         },
                         {
                           "type": "null"
@@ -336,7 +366,7 @@
                                 "restore",
                                 "window-in-progress"
                               ],
-                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on although a planned window runs until `at`"
+                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on (or unknown) while a planned window runs until `at`"
                             },
                             "at": {
                               "type": "number",
@@ -453,6 +483,8 @@
                     "now",
                     "power",
                     "since",
+                    "noLink",
+                    "maintenance",
                     "hint",
                     "next",
                     "schedule",
@@ -518,7 +550,7 @@
           "sites"
         ],
         "summary": "Live updates (Server-Sent Events)",
-        "description": "text/event-stream. On connect: `state` (same body as /state). Then: `state` after every change, `power` {state, at, detectedAt, approximate}, `false-alarm` {outageStartedAt}, `schedule` {kind, title, body, …}, `reminder` {kind, leadMinutes, start, end, power}, `voltage` {t, voltage}, `voltage-alert` {kind: low|high, critical, voltage, since} (below 190 V or from 245 V, confirmed within a minute; critical: below 170 V, possibly as a second alert of the episode; none in the first 2 minutes after the power returns), `voltage-stabilized` {kind, voltage, since, at} (2 minutes back to normal). Comment lines every 25 s keep the stream open. No replay: a reconnecting client gets a fresh `state`.",
+        "description": "text/event-stream. On connect: `state` (same body as /state). Then: `state` after every change (also when the building falls silent and `power` becomes unknown with `noLink`, and when it is heard again: no `power` event for these), `power` {state, at, detectedAt, approximate}, `false-alarm` {outageStartedAt}, `schedule` {kind, title, body, …}, `reminder` {kind, leadMinutes, start, end, power}, `voltage` {t, voltage}, `voltage-alert` {kind: low|high, critical, voltage, since} (below 190 V or from 245 V, confirmed within a minute; critical: below 170 V, possibly as a second alert of the episode; none in the first 2 minutes after the power returns), `voltage-stabilized` {kind, voltage, since, at} (2 minutes back to normal). Comment lines every 25 s keep the stream open. No replay: a reconnecting client gets a fresh `state`.",
         "parameters": [
           {
             "name": "siteId",
@@ -564,7 +596,37 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Start of the current power state"
+                      "description": "Start of the current power state; with `noLink`: when the building was last heard"
+                    },
+                    "noLink": {
+                      "type": "boolean",
+                      "description": "true: `power` is unknown because the building has not been heard since `since` (its hub is without internet or off) — the light there may be on or off. false with `power` unknown: nothing was heard from the building yet (`since` is null)"
+                    },
+                    "maintenance": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "since": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            },
+                            "until": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            }
+                          },
+                          "required": [
+                            "since",
+                            "until"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "«Обслуговування»: the building's owner (or the admin) works on its hub or plug until `until`. Nothing is recorded or announced meanwhile; `power` and `since` are as they were when it began. Show «Обслуговування» instead of the light. At the end the light comes from the hub again (a change is announced like any other)"
                     },
                     "hint": {
                       "anyOf": [
@@ -585,7 +647,7 @@
                             "html"
                           ],
                           "additionalProperties": false,
-                          "description": "Plan hint for the current state: when power returns / when the next outage is"
+                          "description": "Plan hint for the current state: when power returns / when the next outage is; with the power unknown: what the schedule says, nothing about the light itself"
                         },
                         {
                           "type": "null"
@@ -604,7 +666,7 @@
                                 "restore",
                                 "window-in-progress"
                               ],
-                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on although a planned window runs until `at`"
+                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on (or unknown) while a planned window runs until `at`"
                             },
                             "at": {
                               "type": "number",
@@ -721,6 +783,8 @@
                     "now",
                     "power",
                     "since",
+                    "noLink",
+                    "maintenance",
                     "hint",
                     "next",
                     "schedule",
@@ -833,14 +897,45 @@
                         {
                           "type": "null"
                         }
-                      ]
+                      ],
+                      "description": "As in the state"
+                    },
+                    "noLink": {
+                      "type": "boolean",
+                      "description": "true: `power` is unknown because the building has not been heard since `since` (its hub is without internet or off) — the light there may be on or off. false with `power` unknown: nothing was heard from the building yet (`since` is null)"
+                    },
+                    "maintenance": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "since": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            },
+                            "until": {
+                              "type": "number",
+                              "description": "Unix time, ms"
+                            }
+                          },
+                          "required": [
+                            "since",
+                            "until"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "«Обслуговування»: the building's owner (or the admin) works on its hub or plug until `until`. Nothing is recorded or announced meanwhile; `power` and `since` are as they were when it began. Show «Обслуговування» instead of the light. At the end the light comes from the hub again (a change is announced like any other)"
                     },
                     "title": {
                       "type": "string",
-                      "description": "«Світло є» / «Світла немає» / «Стан невідомий»"
+                      "description": "«Світло є» / «Світла немає» / «Стан невідомий» / «Обслуговування хаба»"
                     },
                     "subtitle": {
-                      "description": "«уже 3 год. 20 хв.»",
+                      "description": "«уже 3 год. 20 хв.»; with `noLink`: «немає зв'язку з 14:58» (since when); with `maintenance`: «до 14:30»",
                       "type": [
                         "string",
                         "null"
@@ -864,7 +959,7 @@
                                 "restore",
                                 "window-in-progress"
                               ],
-                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on although a planned window runs until `at`"
+                              "description": "outage: next planned outage starts; restore: power is off, the planned window ends; window-in-progress: power is on (or unknown) while a planned window runs until `at`"
                             },
                             "at": {
                               "type": "number",
@@ -1098,6 +1193,8 @@
                     "now",
                     "power",
                     "since",
+                    "noLink",
+                    "maintenance",
                     "title",
                     "subtitle",
                     "hint",

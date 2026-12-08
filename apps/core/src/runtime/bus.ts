@@ -25,6 +25,17 @@ export type CoreEvents = {
     previousSince: number | null;
   };
   "power.false-alarm": { siteId: string; outageStartedAt: number; detectedAt: number };
+  /** «Обслуговування» began (or its end moved: `extended`) — services/maintenance.ts. */
+  "maintenance.started": {
+    siteId: string;
+    until: number;
+    byUserId: number | null;
+    extended: boolean;
+  };
+  /** «Обслуговування» is over at `at`; a light other than before it comes as power.changed. */
+  "maintenance.ended": { siteId: string; at: number; startedAt: number };
+  /** An owner's building got another address (and the queue YASNO gives it). */
+  "site.moved": { siteId: string; byUserId: number };
   "power.blip": { siteId: string; from: number; to: number };
   "power.network-gap": {
     siteId: string;
@@ -64,6 +75,13 @@ export type CoreEvents = {
     rebooted: boolean;
     powerLoss: boolean;
   };
+  /**
+   * The hub has been silent for so long that the site's light is shown as unknown since `since`
+   * (the hub's last report). Not a power change: no notice to subscribers.
+   */
+  "hub.unknown": { siteId: string; deviceId: string; since: number };
+  /** The hub reports again: the site shows the light by its reports (power changes follow, if any). */
+  "hub.fresh": { siteId: string; deviceId: string };
   /** The hub came back from a restart on another firmware (an update, or flashed by hand). */
   "hub.updated": { siteId: string; deviceId: string; from: string; to: string };
   /** A new firmware did not confirm itself: the hub went back to `fw` and won't take `version`. */

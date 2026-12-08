@@ -4,6 +4,7 @@ export * as schema from "./schema.ts";
 export {
   createStore,
   type HubRow,
+  type MaintenanceRow,
   type OutboxItem,
   type RequestRow,
   type SiteRow,

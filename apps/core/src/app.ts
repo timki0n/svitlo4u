@@ -39,9 +39,11 @@ import { buildServer } from "./server.ts";
 import { BackupService, loadBackupConfig } from "./services/backup.ts";
 import { EveningService, type EveningTimings } from "./services/evenings.ts";
 import { FirmwareService, loadFirmwareConfig, registerFirmwareRoute } from "./services/firmware.ts";
+import { HubFleet } from "./services/fleet.ts";
 import { GameService } from "./services/game.ts";
 import { HubPowerService } from "./services/hub-power.ts";
 import { ChromiumScheduleImages, type ScheduleImages } from "./services/images.ts";
+import { MaintenanceService } from "./services/maintenance.ts";
 import { HubOwnership, type HubStatus, NO_STATUS } from "./services/ownership.ts";
 import { PowerService } from "./services/power.ts";
 import { ReminderService } from "./services/reminders.ts";
@@ -92,6 +94,8 @@ export type Core = {
   power: Map<string, PowerService>;
   /** Power of hub sites (docs/hub-protocol.md). */
   hubs: Map<string, HubPowerService>;
+  /** «Обслуговування»: buildings whose reports are not recorded nor announced for a while. */
+  maintenance: MaintenanceService;
   /** Hub owners and the buildings they created in the bot. */
   ownership: HubOwnership;
   schedules: ScheduleService;
@@ -150,10 +154,16 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     status: (siteId) => hubs.get(siteId)?.status() ?? NO_STATUS,
     light: (siteId) => {
       const now = state.has(siteId) ? state.get(siteId) : null;
-      return { power: now?.power ?? "unknown", since: now?.since ?? null };
+      return {
+        power: now?.power ?? "unknown",
+        since: now?.since ?? null,
+        maintenance: now?.maintenance ?? null,
+      };
     },
   });
   sites.push(...ownership.ownerSites());
+  // Every hub, what it runs and which firmware it gets (/firmware in the admin chat).
+  const fleet = new HubFleet({ store, clock, sites: () => sites, firmware: () => firmware });
 
   // ≈ when the core last ran (the detector state is saved every few seconds, at least once a
   // minute even during an outage).
@@ -165,6 +175,17 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
   const bus: Bus = new EventBus((type, err) => log.error({ type, err }, "event handler failed"));
   const state = new SiteStateStore(sites);
   logEvents(bus, log, clock);
+  // «Обслуговування»: the power services keep listening, nothing they decide is kept or told.
+  const maintenance = new MaintenanceService({
+    store,
+    bus,
+    clock,
+    state,
+    service: (siteId) => hubs.get(siteId) ?? power.get(siteId) ?? null,
+  });
+  const paused = (siteId: string) => maintenance.active(siteId) !== null;
+  // An owner's building moved: its new queue's schedule (set up once the pollers exist).
+  let regroup: (site: SiteConfig) => void = () => {};
 
   // Channels subscribe before any service starts, so no event is missed.
   const senders = new Map<string, ChannelSender>();
@@ -217,9 +238,11 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
       stats: (id) => notifier?.reports.stats(id) ?? "",
       hubs: () =>
         hubsReport(store, sites, (id) => hubs.get(id)?.status() ?? NO_STATUS, clock.now()),
+      firmware: (args) => fleet.command(args),
     },
     ownership: () => ownership,
     addresses,
+    maintenance,
     publicUrl: config.publicUrl,
     updates: config.telegramUpdates,
     images,
@@ -300,6 +323,12 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     ownership,
     botUsername: () => telegram.botUsername(),
     leaveChat: (siteId, chatId) => telegram.leaveChat(siteId, chatId),
+    addresses,
+    maintenance,
+    moved: (site, byUserId) => {
+      regroup(site);
+      bus.emit("site.moved", { siteId: site.id, byUserId });
+    },
   });
   registerAddresses(app, { addresses, sites: () => sites, store, clock, bus });
   telegram.registerRoutes(app);
@@ -344,7 +373,10 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
 
   for (const site of sites) {
     if (site.hub) {
-      hubs.set(site.id, new HubPowerService({ site, hub: site.hub, store, bus, clock, state }));
+      hubs.set(
+        site.id,
+        new HubPowerService({ site, hub: site.hub, store, bus, clock, state, paused }),
+      );
       continue;
     }
     const service = new PowerService({
@@ -354,9 +386,12 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
       clock,
       state,
       probe: (siteId) => plugAdapter?.probe(siteId) ?? false,
+      paused,
     });
     power.set(site.id, service);
   }
+  // Pauses from the last run: their frozen light over the services' own, those over end now.
+  maintenance.restore();
 
   const schedules = new ScheduleService({ sites, store, bus, clock, state });
   schedules.hydrate();
@@ -409,12 +444,18 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     const firmwareService = firmware;
     registerHubRoutes(app, {
       verifier,
-      onReport: (event) => hubs.get(event.siteId)?.onReport(event),
+      onReport: (event) => {
+        fleet.seen(event);
+        hubs.get(event.siteId)?.onReport(event);
+      },
       onReject: (reason, remote, deviceId) =>
         bus.emit("heartbeat.rejected", { reason, remote, ...(deviceId ? { deviceId } : {}) }),
       offer: (event) => {
+        // The policy is the hub's row's (the admin's /firmware), not the device config's copy.
         const device = verifier.device(event.deviceId);
-        return firmwareService && device ? firmwareService.offer(device.firmware, event) : null;
+        return firmwareService && device
+          ? firmwareService.offer(fleet.policyOf(device.id, device.firmware), event)
+          : null;
       },
       onOfferError: (error, event) =>
         log.warn({ err: error, deviceId: event.deviceId }, "hub firmware offer failed"),
@@ -459,22 +500,8 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
   pollers.push(
     ...[...byFeed.values()].map((feed) => makePoller(feed.region, feed.dso, [...feed.groups])),
   );
-
-  // A building created by its owner while the core runs: the same services as at the start.
-  addSite = (site) => {
-    if (state.has(site.id)) return;
-    sites.push(site);
-    state.add(site);
-    if (site.hub) {
-      const service = new HubPowerService({ site, hub: site.hub, store, bus, clock, state });
-      hubs.set(site.id, service);
-      service.start();
-      hubVerifier?.set(site.hub);
-    }
-    const reminder = new ReminderService({ site, store, bus, clock, state });
-    reminders.push(reminder);
-    reminder.start();
-    schedules.hydrateSite(site);
+  /** The poller of a building's feed serves its queue (a new poller for a new feed). */
+  const pollGroupOf = (site: SiteConfig) => {
     const feed = `${site.yasno.region}/${site.yasno.dso}`;
     const poller = pollers.find((p) => p.feed === feed);
     if (poller) poller.addGroup(site.yasno.group);
@@ -483,6 +510,36 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
       pollers.push(added);
       added.start();
     }
+  };
+  regroup = (site) => {
+    schedules.regroup(site);
+    pollGroupOf(site);
+  };
+
+  // A building created by its owner while the core runs: the same services as at the start.
+  addSite = (site) => {
+    if (state.has(site.id)) return;
+    sites.push(site);
+    state.add(site);
+    if (site.hub) {
+      const service = new HubPowerService({
+        site,
+        hub: site.hub,
+        store,
+        bus,
+        clock,
+        state,
+        paused,
+      });
+      hubs.set(site.id, service);
+      service.start();
+      hubVerifier?.set(site.hub);
+    }
+    const reminder = new ReminderService({ site, store, bus, clock, state });
+    reminders.push(reminder);
+    reminder.start();
+    schedules.hydrateSite(site);
+    pollGroupOf(site);
     telegram.addSite(site);
     log.info({ site: site.id, name: site.name, group: site.yasno.group }, "building added");
   };
@@ -529,6 +586,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     sites,
     power,
     hubs,
+    maintenance,
     ownership,
     schedules,
     pollers,
@@ -544,6 +602,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
       backup?.stop();
       weather?.stop();
       firmware?.stop();
+      maintenance.stop();
       for (const poller of pollers) poller.stop();
       await udp?.close();
       for (const service of reminders) service.stop();
@@ -581,6 +640,13 @@ function logEvents(bus: Bus, log: FastifyInstance["log"], clock: Clock): void {
   bus.on("power.false-alarm", (e) =>
     log.info({ site: e.siteId, outageStartedAt: iso(e.outageStartedAt) }, "false alarm retracted"),
   );
+  bus.on("maintenance.started", (e) =>
+    log.info({ site: e.siteId, until: iso(e.until), by: e.byUserId }, "maintenance started"),
+  );
+  bus.on("maintenance.ended", (e) =>
+    log.info({ site: e.siteId, at: iso(e.at), from: iso(e.startedAt) }, "maintenance ended"),
+  );
+  bus.on("site.moved", (e) => log.info({ site: e.siteId, by: e.byUserId }, "building moved"));
   bus.on("power.blip", (e) =>
     log.info({ site: e.siteId, from: iso(e.from), ms: e.to - e.from }, "power blip"),
   );

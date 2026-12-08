@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { AboutScreen } from "./About.tsx";
 import { AddScreen } from "./Add.tsx";
+import { AddressesScreen } from "./Addresses.tsx";
 import { Guard } from "./Guard.tsx";
 import { HistoryScreen } from "./History.tsx";
 import { useLive } from "./live.ts";
@@ -19,9 +20,10 @@ function tabFromHash(): Tab {
   const hash = location.hash.replace(/^#\/?/, "");
   if (hash === "game" || hash.startsWith("game/")) return "game";
   // «Мої будинки» (the button by the building's name) and «Знайти мій будинок» from there;
-  // «Про проєкт» (the link at the right of the header) and «Віджет на iPhone» from there
+  // «Про проєкт» (the link at the right of the header) and «Віджет на iPhone» from there;
+  // the admin's «Адреси будинків» from «Знайти мій будинок»
   if (hash === "my" || hash.startsWith("my/")) return "my"; // #/my/<id>: one of my buildings
-  if (hash === "add" || hash === "about" || hash === "widget") return hash;
+  if (hash === "add" || hash === "addresses" || hash === "about" || hash === "widget") return hash;
   return hash === "schedule" || hash === "history" ? hash : "now";
 }
 
@@ -60,7 +62,8 @@ function Site({ siteId }: { siteId: string | null }) {
   const live = useLive(siteId);
 
   useEffect(() => {
-    if (tab !== "my" && tab !== "add" && tab !== "about" && tab !== "widget") setLastMain(tab);
+    const sub = ["my", "add", "addresses", "about", "widget"];
+    if (!sub.includes(tab)) setLastMain(tab);
   }, [tab]);
 
   useEffect(() => {
@@ -105,6 +108,7 @@ function Site({ siteId }: { siteId: string | null }) {
         {tab === "history" && <HistoryScreen site={live.site} now={live.now} />}
         {tab === "my" && <MineScreen live={live} back={back} />}
         {tab === "add" && <AddScreen />}
+        {tab === "addresses" && <AddressesScreen />}
         {tab === "about" && <AboutScreen back={back} />}
         {tab === "widget" && (
           <Suspense fallback={<main className="screen" />}>

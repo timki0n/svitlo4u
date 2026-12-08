@@ -106,6 +106,27 @@ chat also `/health`, `/stats`, `/notify <HTML>` (announcement to all chats of th
 `/testscreenshot [завтра]` (the schedule picture, to check how it looks) and `/hubs` (every hub,
 its building, owner and last report). The first word of an admin command may name the building:
 `/health hub-test`, `/notify b-k3f9a7x2qm Текст`; without it the command is about ЖК 4U.
+`/public <building> on|off` (admin chat) puts a building its owner created into the public list —
+the `/start` buttons, `/api/v1/sites`, the address search (by the address its owner gave when
+claiming the hub, and by any the admin gave it in «Адреси будинків») — or takes it out; without
+arguments it lists such buildings. They are born `link`: only the admin opens them.
+`/pause <building> 30|60|180|off` (admin chat): «Обслуговування» of any building, ЖК 4U too — for
+that long nothing its hub (or ESP) reports is recorded or announced, the site, the bot and the
+widget say «Обслуговування» instead of the light; at the end the light comes from the hub again,
+and a light other than before the pause is announced like any change. Owners start it themselves
+in «Мої будинки». Without arguments it lists the pauses going on.
+`/firmware [<hub> stable|test|off|x.y.z]` (admin chat): every hub — what it runs and which releases
+it gets — and a hub put on the stable releases (the default), on the test ones too (it tries a new
+version before the rest), on one version, or on none (docs/hub-protocol.md → Updates).
+
+A plain `/start` in a private chat («Обрати будинок» in the menu) offers the bot's public buildings
+as buttons — the first 20 in the order of `config/sites.yaml`, the chat's own marked ✓ — and, with
+`webApp`, «Знайти за адресою», which opens the Mini App's «Мої будинки» (the address search is its
+main button). A button does what the `t.me/<bot>?start=<building>` link does: the chat follows that
+building only, it becomes the person's own, the admin chat gets a note. Buildings with
+`access: link` get no button: their link or their hub's QR opens them. In a group `/start` only
+describes the building the group follows. Until a person chooses, the other commands answer about
+ЖК 4U.
 
 `/feed` is for the developer only (the user of a private `adminChatId`) and is not in the menu.
 Sent in a group topic (or a group without topics), it subscribes that topic and makes it read-only:

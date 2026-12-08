@@ -28,6 +28,7 @@ function report(over: Partial<HubReportEvent> = {}): HubReportEvent {
     rst: "sw",
     why: null,
     fw: "0.2.0",
+    build: "prod",
     paired: true,
     mains: "on",
     mainsSince: 10,
@@ -36,6 +37,8 @@ function report(over: Partial<HubReportEvent> = {}): HubReportEvent {
     linkGaps: 0,
     longestGap: 0,
     alertDelay: 8,
+    zbChannel: null,
+    radio: null,
     rssiAvg: -55,
     wifi: null,
     events: [],
@@ -95,6 +98,19 @@ describe("which firmware a hub gets", () => {
     expect(pickHubFirmware("0.9.0", "0.2.0", available, null)).toBeNull();
     expect(pickHubFirmware("off", "0.1.0", available, null)).toBeNull();
   });
+
+  it("test releases reach only the hubs on test, or the one pinned to them", () => {
+    const test = ["0.3.1"];
+    expect(pickHubFirmware("latest", "0.3.0", available, null, test)).toBeNull();
+    expect(pickHubFirmware("test", "0.3.0", available, null, test)).toBe("0.3.1");
+    expect(pickHubFirmware("test", "0.2.0", available, null, test)).toBe("0.3.1");
+    expect(pickHubFirmware("0.3.1", "0.2.0", available, null, test)).toBe("0.3.1");
+    // a test release that went wrong: rolled back, never again; the stable one stays
+    expect(pickHubFirmware("test", "0.3.0", available, "0.3.1", test)).toBeNull();
+    // back on stable from a newer test release: no downgrade by itself
+    expect(pickHubFirmware("latest", "0.3.1", available, null, test)).toBeNull();
+    expect(pickHubFirmware("nonsense", "0.2.0", available, null, test)).toBeNull();
+  });
 });
 
 describe("FirmwareService", () => {
@@ -150,6 +166,8 @@ describe("FirmwareService", () => {
           "hub-v0.2.1": good,
           "hub-v0.2.3": mislabeled,
           "hub-v0.2.4": fakeHubImage("0.2.4"),
+          // a test release whose image says 0.2.1
+          "hub-v0.9.0": good,
         }[tag as string];
         return data ? new Response(new Uint8Array(data)) : new Response("", { status: 404 });
       }
@@ -223,6 +241,146 @@ describe("FirmwareService", () => {
     service.scan();
     expect(service.versions()).toEqual(["0.3.0"]);
     expect((await service.offer("latest", report()))?.url).toBe("/iot/hub/firmware/hub-0.3.0.bin");
+  });
+
+  it("each hub is offered its own build: the debug one never reaches a production hub", async () => {
+    const debug = (version: string) => fakeHubImage(version, { project: "svitlo4u_hub_debug" });
+    writeFileSync(join(dir, "hub-0.3.0.bin"), fakeHubImage("0.3.0"));
+    writeFileSync(join(dir, "hub-debug-0.3.0.bin"), debug("0.3.0"));
+    writeFileSync(join(dir, "hub-debug-0.3.1.bin"), debug("0.3.1"));
+    writeFileSync(join(dir, "hub-debug-0.3.2.bin"), fakeHubImage("0.3.2")); // a production image
+    writeFileSync(join(dir, "hub-0.3.3.bin"), debug("0.3.3")); // a debug image under a production name
+    const service = new FirmwareService({
+      config: { dir, repo: null, s3: null },
+      clock: new ManualClock(0),
+    });
+    service.scan();
+    expect(service.versions()).toEqual(["0.3.0"]);
+    expect(service.versions("debug")).toEqual(["0.3.0", "0.3.1"]);
+    expect((await service.offer("latest", report()))?.url).toBe("/iot/hub/firmware/hub-0.3.0.bin");
+    expect(await service.offer("latest", report({ fw: "0.3.0" }))).toBeNull();
+    expect((await service.offer("latest", report({ build: "debug", fw: "0.3.0" })))?.url).toBe(
+      "/iot/hub/firmware/hub-debug-0.3.1.bin",
+    );
+    expect(service.image("0.3.1")).toBeUndefined();
+    expect(service.image("0.3.1", "debug")?.size).toBe(4096);
+  });
+
+  it("a release gives both builds; each lands under its own name", async () => {
+    const prod = fakeHubImage("0.5.0");
+    const debug = fakeHubImage("0.5.0", { project: "svitlo4u_hub_debug" });
+    const release = {
+      tag_name: "hub-v0.5.0",
+      draft: false,
+      prerelease: false,
+      assets: [
+        {
+          name: "svitlo4u_hub.bin",
+          size: prod.length,
+          digest: `sha256:${sha(prod)}`,
+          browser_download_url:
+            "https://github.com/o/r/releases/download/hub-v0.5.0/svitlo4u_hub.bin",
+        },
+        {
+          name: "svitlo4u_hub_debug.bin",
+          size: debug.length,
+          digest: `sha256:${sha(debug)}`,
+          browser_download_url:
+            "https://github.com/o/r/releases/download/hub-v0.5.0/svitlo4u_hub_debug.bin",
+        },
+      ],
+    };
+    const service = new FirmwareService({
+      config: { dir, repo: "o/r", s3: null },
+      clock: new ManualClock(0),
+      fetch: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.host === "api.github.com") return Response.json([release]);
+        const data = url.pathname.endsWith("_debug.bin") ? debug : prod;
+        return new Response(new Uint8Array(data));
+      },
+    });
+    await service.refresh();
+    expect(service.status.error).toBeNull();
+    expect([service.versions(), service.versions("debug")]).toEqual([["0.5.0"], ["0.5.0"]]);
+    expect(existsSync(join(dir, "hub-0.5.0.bin"))).toBe(true);
+    expect(existsSync(join(dir, "hub-debug-0.5.0.bin"))).toBe(true);
+    expect(service.image("0.5.0", "debug")?.sha256).toBe(sha(debug));
+  });
+
+  it("a test release reaches the hubs on test first; made stable, every hub", async () => {
+    const image = fakeHubImage("0.6.0");
+    const release = {
+      tag_name: "hub-v0.6.0",
+      draft: false,
+      prerelease: true,
+      assets: [
+        {
+          name: "svitlo4u_hub.bin",
+          size: image.length,
+          digest: `sha256:${sha(image)}`,
+          browser_download_url:
+            "https://github.com/o/r/releases/download/hub-v0.6.0/svitlo4u_hub.bin",
+        },
+      ],
+    };
+    const downloads: string[] = [];
+    const deps = {
+      config: { dir, repo: "o/r", s3: null },
+      clock: new ManualClock(0),
+      fetch: async (request: Request) => {
+        if (new URL(request.url).host === "api.github.com") return Response.json([release]);
+        downloads.push(request.url);
+        return new Response(new Uint8Array(image));
+      },
+    };
+    const service = new FirmwareService(deps);
+    await service.refresh();
+    expect(service.status.error).toBeNull();
+    expect([service.versions("prod", "stable"), service.versions("prod", "test")]).toEqual([
+      [],
+      ["0.6.0"],
+    ]);
+    // In the cache it says so: a restart knows it before GitHub is asked again.
+    expect(existsSync(join(dir, "hub-0.6.0.test.bin"))).toBe(true);
+    const old = report({ fw: "0.5.0" });
+    expect(await service.offer("latest", old)).toBeNull();
+    expect((await service.offer("test", old))?.url).toBe("/iot/hub/firmware/hub-0.6.0.test.bin");
+    expect((await service.offer("0.6.0", old))?.version).toBe("0.6.0");
+
+    const restarted = new FirmwareService(deps);
+    restarted.scan();
+    expect(restarted.versions("prod", "test")).toEqual(["0.6.0"]);
+    expect(await restarted.offer("latest", old)).toBeNull();
+
+    // Made stable on GitHub: the core renames it and every hub gets it — nothing downloaded again.
+    release.prerelease = false;
+    await service.refresh();
+    expect(existsSync(join(dir, "hub-0.6.0.test.bin"))).toBe(false);
+    expect(existsSync(join(dir, "hub-0.6.0.bin"))).toBe(true);
+    expect((await service.offer("latest", old))?.url).toBe("/iot/hub/firmware/hub-0.6.0.bin");
+    expect(downloads).toHaveLength(1);
+  });
+
+  it("the protected builds have their own images; a build the core does not know gets none", async () => {
+    writeFileSync(
+      join(dir, "hub-rehearsal-0.3.0.bin"),
+      fakeHubImage("0.3.0", { project: "svitlo4u_hub_rehearsal" }),
+    );
+    writeFileSync(join(dir, "hub-secure-0.3.0.bin"), fakeHubImage("0.3.0")); // an open image
+    writeFileSync(join(dir, "hub-0.3.0.bin"), fakeHubImage("0.3.0"));
+    const service = new FirmwareService({
+      config: { dir, repo: null, s3: null },
+      clock: new ManualClock(0),
+    });
+    service.scan();
+    expect(service.versions("rehearsal")).toEqual(["0.3.0"]);
+    expect(service.versions("secure")).toEqual([]);
+    expect((await service.offer("latest", report({ build: "rehearsal", fw: "0.2.0" })))?.url).toBe(
+      "/iot/hub/firmware/hub-rehearsal-0.3.0.bin",
+    );
+    expect(await service.offer("latest", report({ build: "secure", fw: "0.2.0" }))).toBeNull();
+    expect(await service.offer("latest", report({ build: null, fw: "0.2.0" }))).toBeNull();
   });
 
   it("offers only when the hub can update and nothing would be blurred by the restart", async () => {

@@ -118,6 +118,10 @@ ${devices}`;
     });
     expect(site?.esp).toEqual([]);
     expect(site?.plug).toBeNull();
+    // Its own time before a silent hub's light is called unknown (default: the detector's 10 min).
+    const patient = hub.replace(" }", ", unknownAfterMs: 1800000 }");
+    const [slow] = parseSitesConfig(`sites:${hubSite(patient)}`, { HUB_SECRET: "h" });
+    expect(slow?.hub?.unknownAfterMs).toBe(1_800_000);
     expect(() => parseSitesConfig(`sites:${hubSite(hub)}`, {})).toThrow(/env HUB_SECRET/);
     expect(() =>
       parseSitesConfig(`sites:${hubSite(`${hub}\n      - { id: p, kind: plug, zigbeeName: p }`)}`, {

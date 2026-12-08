@@ -35,6 +35,7 @@ import {
   requests,
   scheduleSnapshots,
   siteAddresses,
+  siteMaintenance,
   sites,
   telegramChats,
   telegramFavorites,
@@ -48,6 +49,7 @@ export type HubRow = typeof hubs.$inferSelect;
 export type TelegramChatRow = typeof telegramChats.$inferSelect;
 export type RequestRow = typeof requests.$inferSelect;
 export type OutboxItem = typeof notificationOutbox.$inferSelect;
+export type MaintenanceRow = typeof siteMaintenance.$inferSelect;
 
 export type Store = ReturnType<typeof createStore>;
 
@@ -80,6 +82,49 @@ export function createStore(db: Db) {
           db.update(sites).set({ name, updatedAt: now }).where(eq(sites.id, id)).run().changes > 0
         );
       },
+      /** "public": in everyone's list; "link": only by its address. */
+      setAccess(id: string, access: "public" | "link", now = Date.now()): boolean {
+        return (
+          db.update(sites).set({ access, updatedAt: now }).where(eq(sites.id, id)).run().changes > 0
+        );
+      },
+      /** The owner's address of the building and the queue YASNO gives it (a move changes both). */
+      setAddress(
+        id: string,
+        address: { text: string; streetId: number; houseId: number },
+        group: string,
+        now = Date.now(),
+      ): boolean {
+        const { text, streetId, houseId } = address;
+        return (
+          db
+            .update(sites)
+            .set({ address: text, streetId, houseId, yasnoGroup: group, updatedAt: now })
+            .where(eq(sites.id, id))
+            .run().changes > 0
+        );
+      },
+    },
+
+    /** «Обслуговування»: buildings whose reports are not recorded nor announced for a while. */
+    maintenance: {
+      list(): MaintenanceRow[] {
+        return db.select().from(siteMaintenance).all();
+      },
+      get(siteId: string): MaintenanceRow | null {
+        return (
+          db.select().from(siteMaintenance).where(eq(siteMaintenance.siteId, siteId)).get() ?? null
+        );
+      },
+      set(row: MaintenanceRow): void {
+        db.insert(siteMaintenance)
+          .values(row)
+          .onConflictDoUpdate({ target: siteMaintenance.siteId, set: row })
+          .run();
+      },
+      clear(siteId: string): void {
+        db.delete(siteMaintenance).where(eq(siteMaintenance.siteId, siteId)).run();
+      },
     },
 
     hubs: {
@@ -92,13 +137,28 @@ export function createStore(db: Db) {
         db.insert(hubs).values(row).run();
         return store.hubs.get(id) as HubRow;
       },
-      /** The row of a sites.yaml hub (its secret stays in the environment). */
-      ensure(id: string, siteId: string, now = Date.now()): HubRow {
+      /**
+       * The row of a sites.yaml hub (its secret stays in the environment); `firmware` is its
+       * policy when the row is new — after that the row's own stands.
+       */
+      ensure(id: string, siteId: string, now = Date.now(), firmware = "latest"): HubRow {
         db.insert(hubs)
-          .values({ id, secret: null, siteId, createdAt: now })
+          .values({ id, secret: null, siteId, firmware, createdAt: now })
           .onConflictDoNothing()
           .run();
         return store.hubs.get(id) as HubRow;
+      },
+      /** Every hub the core knows (sites.yaml and the bench), the oldest first. */
+      list(): HubRow[] {
+        return db.select().from(hubs).orderBy(asc(hubs.createdAt), asc(hubs.id)).all();
+      },
+      /** Which firmware the hub gets ("latest", "test", "off" or "x.y.z"). */
+      setFirmware(id: string, firmware: string): boolean {
+        return db.update(hubs).set({ firmware }).where(eq(hubs.id, id)).run().changes > 0;
+      },
+      /** What the hub said it runs, and when. */
+      seen(id: string, fw: string | null, build: string | null, at: number): void {
+        db.update(hubs).set({ fw, build, seenAt: at }).where(eq(hubs.id, id)).run();
       },
       /** Bench hubs (with their own secret). */
       listWithSecret(): HubRow[] {
@@ -196,6 +256,16 @@ export function createStore(db: Db) {
             target: [siteAddresses.streetId, siteAddresses.houseId],
             set: { siteId, text: address.text },
           })
+          .run();
+      },
+      /** Every attached address: a short list, the admin adds them one by one. */
+      list() {
+        return db.select().from(siteAddresses).all();
+      },
+      /** Forget the address under this pair of YASNO ids (YASNO gave it new ones). */
+      remove(streetId: number, houseId: number): void {
+        db.delete(siteAddresses)
+          .where(and(eq(siteAddresses.streetId, streetId), eq(siteAddresses.houseId, houseId)))
           .run();
       },
       of(siteId: string) {

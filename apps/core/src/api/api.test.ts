@@ -231,6 +231,63 @@ describe("API v1", () => {
     expect(off.hint.text).not.toContain("<");
   });
 
+  it("no link with the building: unknown since it was last heard, the hint is the schedule alone", async () => {
+    const c = await start();
+    seed(c);
+    // Nothing was heard from it yet: unknown without a time.
+    c.state.update("4u", { power: "unknown", since: null });
+    const never = (await get(c, "/api/v1/sites/4u/state")).body;
+    expect(never).toMatchObject({ power: "unknown", since: null, noLink: false });
+    expect((await get(c, "/api/v1/sites/4u/widget")).body).toMatchObject({
+      title: "Стан невідомий",
+      subtitle: null,
+      noLink: false,
+    });
+
+    // Heard until 12:40, silent since: the schedule's next outage is still worth telling.
+    // (Set again after every jump of the clock: this site's own ESP detector has its say on it.)
+    const silence = () =>
+      c.state.update("4u", { power: "unknown", since: at("2026-11-10", "12:40") });
+    silence();
+    const silent = (await get(c, "/api/v1/sites/4u/state")).body;
+    expect(silent).toMatchObject({
+      power: "unknown",
+      since: at("2026-11-10", "12:40"),
+      noLink: true,
+      hint: { text: "Найближче відключення о 20:00" },
+      next: { kind: "outage", label: "Відключення о 20:00" },
+    });
+    expect((await get(c, "/api/v1/sites/4u/widget")).body).toMatchObject({
+      power: "unknown",
+      noLink: true,
+      title: "Стан невідомий",
+      subtitle: "немає зв'язку з 12:40",
+    });
+
+    // Inside a planned window nothing is said of the light («світло може зникнути» would be a guess).
+    clock.advanceTo(at("2026-11-10", "21:00"));
+    silence();
+    const inWindow = (await get(c, "/api/v1/sites/4u/state")).body;
+    expect(inWindow.hint.text).toBe("За графіком зараз відключення до 02:00.");
+    expect(inWindow.next).toEqual({
+      kind: "window-in-progress",
+      at: at("2026-11-11", "02:00"),
+      label: "За графіком відключення до 02:00",
+    });
+
+    // Silent for days: the day goes with the time.
+    clock.advanceTo(at("2026-11-11", "09:00"));
+    silence();
+    expect((await get(c, "/api/v1/sites/4u/widget")).body.subtitle).toBe(
+      "немає зв'язку з учора, 12:40",
+    );
+    clock.advanceTo(at("2026-11-13", "09:00"));
+    silence();
+    expect((await get(c, "/api/v1/sites/4u/widget")).body.subtitle).toBe(
+      "немає зв'язку з 10.11, 12:40",
+    );
+  });
+
   it("widget: ready labels, a 48-hour timeline split by day, real outages and refresh time", async () => {
     const c = await start();
     seed(c);

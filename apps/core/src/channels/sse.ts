@@ -52,6 +52,13 @@ export class SseHub {
         this.sendState(e.siteId);
       }),
       bus.on("schedule.updated", (e) => this.sendState(e.siteId)),
+      // The building fell silent for long (the light there is unknown) or is heard again: the state
+      // changed, the power did not — no `power` event.
+      bus.on("hub.unknown", (e) => this.sendState(e.siteId)),
+      bus.on("hub.fresh", (e) => this.sendState(e.siteId)),
+      // «Обслуговування» began or is over (a changed light comes as `power` too).
+      bus.on("maintenance.started", (e) => this.sendState(e.siteId)),
+      bus.on("maintenance.ended", (e) => this.sendState(e.siteId)),
       bus.on("schedule.notification", (e) =>
         this.send(e.siteId, "schedule", { kind: e.notification.kind, ...e.notification.web }),
       ),

@@ -189,6 +189,54 @@ describe("Scriptable widget", () => {
     expect(texts(older.widget)).toContain("з 18.11, 22:00");
   });
 
+  it("no link with the building: unknown, and since when it is silent", async () => {
+    const data = {
+      ...widgetData(),
+      power: "unknown",
+      noLink: true,
+      title: "Стан невідомий",
+      subtitle: "немає зв'язку з 13:08",
+    };
+    const run = await runScript(source, { family: "medium", now: NOW, respond: ok(data) });
+    expect(texts(run.widget).slice(0, 4)).toEqual([
+      "Стан невідомий",
+      "немає зв'язку з 13:08",
+      "ЖК 4U",
+      "Відключення о 19:30",
+    ]);
+    const inline = await runScript(source, {
+      family: "accessoryInline",
+      now: NOW,
+      respond: ok(data),
+    });
+    expect(texts(inline.widget)).toEqual(["Стан невідомий · немає зв'язку з 13:08"]);
+    // nothing was ever heard from it
+    const never = await runScript(source, {
+      family: "small",
+      now: NOW,
+      respond: ok({ ...data, noLink: false, since: null, subtitle: null }),
+    });
+    expect(texts(never.widget)).toContain("датчик не відповідає");
+  });
+
+  it("«Обслуговування»: said instead of the light, with until when", async () => {
+    const data = {
+      ...widgetData(),
+      power: "on",
+      maintenance: { since: NOW - 15 * 60_000, until: NOW + 45 * 60_000 },
+      title: "Обслуговування хаба",
+      subtitle: "до 18:30",
+    };
+    const run = await runScript(source, { family: "medium", now: NOW, respond: ok(data) });
+    expect(texts(run.widget).slice(0, 2)).toEqual(["Обслуговування хаба", "до 18:30"]);
+    const inline = await runScript(source, {
+      family: "accessoryInline",
+      now: NOW,
+      respond: ok(data),
+    });
+    expect(texts(inline.widget)).toEqual(["Обслуговування хаба · до 18:30"]);
+  });
+
   it("marks emergency shutdowns over the last schedule", async () => {
     const data = widgetData();
     Object.assign(data.timeline.days[0] ?? {}, {

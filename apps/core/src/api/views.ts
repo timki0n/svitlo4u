@@ -39,15 +39,30 @@ export function plainText(html: string): string {
     .replaceAll("&amp;", "&");
 }
 
+/** «з 14:58», «з учора, 22:10», «з 19.11, 22:10»: a building may be silent for days. */
+export function sinceLabel(since: number, now: number, tz: string): string {
+  const time = formatHHMM(since, tz);
+  const day = localDate(since, tz);
+  const today = localDate(now, tz);
+  if (day === today) return `з ${time}`;
+  if (day === addDays(today, -1)) return `з учора, ${time}`;
+  const [, m, d] = day.split("-");
+  return `з ${d}.${m}, ${time}`;
+}
+
 export function stateView(state: SiteStateStore, siteId: string, now: number): ResponseOf<"state"> {
   const current = state.get(siteId);
   const plan = state.planTexts(siteId, now);
+  // With the power unknown `plan.outage` is the schedule alone (see SiteStateStore.planTexts).
   const hint = plan ? (current.power === "off" ? plan.restore : plan.outage) : null;
   return {
     siteId,
     now,
     power: current.power,
     since: current.since,
+    // Unknown with a time: the building was heard until then; without one it was never heard.
+    noLink: current.power === "unknown" && current.since !== null,
+    maintenance: current.maintenance,
     hint: hint ? { text: plainText(hint), html: hint } : null,
     next: nextChange(state, siteId, now),
     schedule: current.schedule
@@ -219,17 +234,29 @@ export function widgetView(
 
   const actual = records.map((o) => ({ start: Math.max(o.start, start), end: o.end }));
 
-  const title =
-    view.power === "on" ? "Світло є" : view.power === "off" ? "Світла немає" : "Стан невідомий";
-  const subtitle =
-    view.power !== "unknown" && view.since !== null
-      ? `уже ${formatDurationLong((now - view.since) / 1000)}`
-      : null;
+  const pause = view.maintenance;
+  const title = pause
+    ? "Обслуговування хаба"
+    : view.power === "on"
+      ? "Світло є"
+      : view.power === "off"
+        ? "Світла немає"
+        : "Стан невідомий";
+  // No link with the building: since when, not a growing «уже …» as if the light were known.
+  const subtitle = pause
+    ? `до ${formatHHMM(pause.until, tz)}`
+    : view.since === null
+      ? null
+      : view.power !== "unknown"
+        ? `уже ${formatDurationLong((now - view.since) / 1000)}`
+        : `немає зв'язку ${sinceLabel(view.since, now, tz)}`;
 
-  // Re-render at the next planned boundary, and at least every 15 minutes (durations age).
+  // Re-render at the next planned boundary, the end of «Обслуговування», and at least every 15
+  // minutes (durations age).
   const boundaries = days
     .flatMap((day) => day.segments.flatMap((s) => [s.start, s.end]))
     .concat(view.next ? [view.next.at] : [])
+    .concat(pause ? [pause.until] : [])
     .filter((t) => t > now);
   const refreshAt = Math.max(now + MINUTE, Math.min(now + WIDGET_MAX_STALE_MS, ...boundaries));
 
@@ -239,6 +266,8 @@ export function widgetView(
     now,
     power: view.power,
     since: view.since,
+    noLink: view.noLink,
+    maintenance: pause,
     title,
     subtitle,
     hint: view.hint?.text ?? null,

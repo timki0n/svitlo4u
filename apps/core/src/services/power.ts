@@ -17,6 +17,7 @@ import type { PlugEvent } from "../adapters/plug.ts";
 import type { Bus } from "../runtime/bus.ts";
 import type { Clock, Timer } from "../runtime/clock.ts";
 import type { SiteConfig } from "../sites-config.ts";
+import type { Pausable, ShownLight } from "./maintenance.ts";
 import type { SiteStateStore } from "./state.ts";
 
 const PERSIST_EVERY_MS = 5_000;
@@ -35,9 +36,11 @@ export type PowerServiceDeps = {
   /** Ask the site's plug for a reading; false when there is no plug or no connection. */
   probe: (siteId: string) => boolean;
   log?: { warn: (msg: string) => void };
+  /** «Обслуговування»: nothing is recorded or announced (services/maintenance.ts). */
+  paused?: (siteId: string) => boolean;
 };
 
-export class PowerService {
+export class PowerService implements Pausable {
   private readonly deps: PowerServiceDeps;
   private detector: DetectorState;
   private wakeTimer: Timer | null = null;
@@ -95,7 +98,7 @@ export class PowerService {
       lastPlugAt: event.t,
       ...(event.voltage !== null ? { lastVoltage: event.voltage } : {}),
     });
-    if (event.voltage !== null) {
+    if (event.voltage !== null && !this.paused) {
       this.deps.store.voltage.add(this.siteId, [{ t: event.t, voltage: event.voltage }]);
       this.deps.bus.emit("voltage.sample", {
         siteId: this.siteId,
@@ -121,11 +124,58 @@ export class PowerService {
     this.schedule();
   }
 
+  private get paused(): boolean {
+    return this.deps.paused?.(this.siteId) ?? false;
+  }
+
+  /**
+   * «Обслуговування» is over: the detector's light now against the one shown before it. The same
+   * goes on from when it began; another is recorded and announced as of the end (approximate).
+   */
+  resume(before: ShownLight, at: number): void {
+    const { state, store, bus } = this.deps;
+    const siteId = this.siteId;
+    const power = this.detector.power;
+    if (power === "unknown") {
+      state.update(siteId, { power, since: this.detector.since });
+      return;
+    }
+    if (power === before.power) {
+      if (before.since !== null) this.detector = { ...this.detector, since: before.since };
+      this.persist();
+      state.update(siteId, { power, since: before.since });
+      return;
+    }
+    store.power.record(
+      siteId,
+      { type: "power", state: power, at, detectedAt: at, reason: "maintenance", approximate: true },
+      at,
+    );
+    this.detector = { ...this.detector, since: at };
+    this.persist();
+    state.update(siteId, { power, since: at });
+    bus.emit("power.changed", {
+      siteId,
+      state: power,
+      at,
+      detectedAt: at,
+      reason: "maintenance",
+      approximate: true,
+      previous: before.power,
+      previousSince: before.since,
+    });
+  }
+
   private apply(effect: DetectorEffect, before: DetectorState): void {
     const { bus, store, clock } = this.deps;
     const siteId = this.siteId;
     if (effect.type === "probe") {
       this.deps.probe(siteId);
+      return;
+    }
+    // «Обслуговування»: the detector goes on, nothing it decides is kept or told (resume).
+    if (this.paused) {
+      if (effect.type === "power") this.persist();
       return;
     }
     store.power.record(siteId, effect, clock.now());

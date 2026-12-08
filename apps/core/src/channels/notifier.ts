@@ -122,6 +122,32 @@ export class Notifier {
           { eventAt: e.at, detectedAt: deps.clock.now() },
         );
       }),
+      // «Обслуговування»: the admin chat only (subscribers hear nothing; a changed light at its
+      // end comes as power.changed).
+      bus.on("maintenance.started", (e) => {
+        const site = deps.state.site(e.siteId);
+        deps.telegram.alert(
+          e.siteId,
+          `🛠 ${escapeHtml(site.name)}: обслуговування ${e.extended ? "продовжено " : ""}до ${formatHHMM(e.until, site.tz)} — світло не записується й не оголошується.`,
+          { silent: true },
+        );
+      }),
+      bus.on("maintenance.ended", (e) => {
+        const site = deps.state.site(e.siteId);
+        deps.telegram.alert(
+          e.siteId,
+          `✅ ${escapeHtml(site.name)}: обслуговування завершилось о ${formatHHMM(e.at, site.tz)} (тривало ${formatDurationLong((e.at - e.startedAt) / 1000)}).`,
+          { silent: true },
+        );
+      }),
+      bus.on("site.moved", (e) => {
+        const site = deps.state.site(e.siteId);
+        deps.telegram.alert(
+          e.siteId,
+          `🏠 ${escapeHtml(site.name)} (${e.siteId}): нова адреса ${escapeHtml(site.address?.text ?? "?")}, черга ${escapeHtml(site.yasno.group)}.`,
+          { silent: true },
+        );
+      }),
       bus.on("power.blip", (e) => {
         const site = deps.state.site(e.siteId);
         deps.telegram.alert(

@@ -5,8 +5,10 @@
  *
  * One bot, many buildings: a chat talks about the building it follows — a chat named in
  * sites.yaml, a /sub or t.me/<bot>?start=<building> (startgroup for a group), a person's own
- * building — else about the bot's home (the first building in sites.yaml, ЖК 4U). The sticker of
- * a hub opens /start own-<hub>-<code>: its owner claims it and creates the building (ownership.ts).
+ * building — else about the bot's home (the first building in sites.yaml, ЖК 4U). A plain /start
+ * in a private chat offers the bot's public buildings to choose from (buttons `pick:<building>`).
+ * The sticker of a hub opens /start own-<hub>-<code>: its owner claims it and creates the building
+ * (ownership.ts).
  *
  * Updates arrive by webhook (`POST /telegram/<home building>`, checked with the secret token
  * header) or, without a public URL, by long polling. `shadow` sites send every announcement to the
@@ -19,6 +21,7 @@ import {
   addDays,
   dayInfo,
   formatDayMessage,
+  formatHHMM,
   localDate,
   scheduleLink,
   withLastScheduleUpdate,
@@ -26,10 +29,15 @@ import {
 import type { OutboxItem, Store } from "@svitlo/storage";
 import type { FastifyInstance } from "fastify";
 import { Bot, type Context, GrammyError, HttpError, InputFile, type Transformer } from "grammy";
-import type { Update, UserFromGetMe } from "grammy/types";
+import type { InlineKeyboardButton, Update, UserFromGetMe } from "grammy/types";
 import type { AddressItem, YasnoAddresses } from "../adapters/yasno-addresses.ts";
 import type { Clock, Timer } from "../runtime/clock.ts";
 import type { ScheduleImages } from "../services/images.ts";
+import {
+  MAINTENANCE_MINUTES,
+  type MaintenanceMinutes,
+  type MaintenanceService,
+} from "../services/maintenance.ts";
 import { cleanName, type HubOwnership, YASNO_FEEDS } from "../services/ownership.ts";
 import { lastFixedSchedule } from "../services/schedule.ts";
 import type { SiteStateStore } from "../services/state.ts";
@@ -58,6 +66,10 @@ import {
   OWNER_NOTES,
   type OwnerNote,
   ownerWelcomeText,
+  PICK_GONE_TEXT,
+  PICK_MARK,
+  PICK_SEARCH_BUTTON,
+  pickText,
   SUB_ADMINS_ONLY_TEXT,
   shadowHeader,
   startText,
@@ -101,6 +113,8 @@ export type AdminReports = {
   stats: (siteId: string) => string;
   /** /hubs: every hub, its building, owner and last report. */
   hubs?: () => string;
+  /** /firmware [hub policy]: which firmware every hub runs and gets; sets a hub's policy. */
+  firmware?: (args: string) => string;
 };
 
 export type TelegramDeps = {
@@ -132,6 +146,8 @@ export type TelegramDeps = {
   ownership?: () => HubOwnership | null;
   /** YASNO's address search: a claimed hub's building gets its queue by the address. */
   addresses?: YasnoAddresses | null;
+  /** «Обслуговування» (/pause in the admin chat). */
+  maintenance?: MaintenanceService | null;
 };
 
 const COMMANDS = [
@@ -139,8 +155,19 @@ const COMMANDS = [
   { command: "today", description: "Графік на сьогодні" },
   { command: "tomorrow", description: "Графік на завтра" },
   { command: "sub", description: "Підписка на сповіщення" },
-  { command: "start", description: "Про бота" },
+  { command: "start", description: "Обрати будинок" },
 ];
+
+/** Callback data of a button of the /start picker: `pick:<building>`. */
+const PICK = "pick:";
+/** The picker offers this many public buildings at most; the rest are found by their address. */
+const PICKER_MAX = 20;
+/**
+ * Where «Знайти за адресою» opens the Mini App: «Мої будинки», whose main button is the address
+ * search. The search itself is the page's hash route #/add, and a launch address cannot carry it:
+ * Telegram puts the launch data into the hash and the page resets it to #/ (apps/web telegram.ts).
+ */
+const ADDRESS_SEARCH_PATH = "/my";
 
 /**
  * Telegram could not take a picture: its own processing (IMAGE_PROCESS_FAILED comes now and then
@@ -754,7 +781,13 @@ export class TelegramChannel {
       }
       const target = payload ? this.bots.get(payload) : undefined;
       if (!target || target.conn !== conn) {
-        await reply(ctx, startText(this.siteFor(conn, ctx).site));
+        // A person chooses their building; a group hears about the one it follows.
+        const picker = ctx.chat.type === "private" ? this.picker(conn, ctx) : null;
+        if (picker) {
+          await reply(ctx, pickText(picker.unlisted), {
+            reply_markup: { inline_keyboard: picker.keyboard },
+          });
+        } else await reply(ctx, startText(this.siteFor(conn, ctx).site));
         return;
       }
       // t.me/<bot>?start=<building> (a person) or ?startgroup=<building> (a group): follow it.
@@ -762,24 +795,7 @@ export class TelegramChannel {
         await reply(ctx, SUB_ADMINS_ONLY_TEXT);
         return;
       }
-      const msg = ctx.message;
-      store.telegram.follow(target.site.id, ctx.chat.id, msg ? topicOf(msg) : 0, clock.now());
-      if (ctx.chat.type === "private" && ctx.from)
-        store.telegramUsers.setSite(ctx.from.id, target.site.id, clock.now());
-      else
-        store.telegramChats.touch(
-          {
-            chatId: ctx.chat.id,
-            type: ctx.chat.type,
-            title: "title" in ctx.chat ? (ctx.chat.title ?? null) : null,
-            ...(ctx.from ? { addedBy: ctx.from.id } : {}),
-          },
-          clock.now(),
-        );
-      await reply(ctx, `${startText(target.site)}\n\n${followText(target.site)}`);
-      this.alert(target.site.id, `🔔 /start ${target.site.id}: ${describeSender(ctx)} підписався`, {
-        silent: true,
-      });
+      await this.followBuilding(ctx, target.site, (text) => reply(ctx, text));
     });
 
     bot.command("status", async (ctx) => {
@@ -794,10 +810,12 @@ export class TelegramChannel {
           now,
           plan: state.planTexts(site.id, now),
           linkUrl: site.linkUrl,
+          tz: site.tz,
           voltage:
             current.lastVoltage !== null
               ? { value: current.lastVoltage, at: current.lastPlugAt }
               : null,
+          maintenance: current.maintenance,
         }),
       );
       if (config.logStatusRequests && !isAdminChat(ctx)) {
@@ -950,6 +968,73 @@ export class TelegramChannel {
     bot.command("hubs", async (ctx) => {
       if (isAdminChat(ctx)) await reply(ctx, reports.hubs?.() ?? "Хабів немає.");
     });
+    // Which hubs try a firmware first: `/firmware <hub> test` (stable, off, or one version).
+    bot.command("firmware", async (ctx) => {
+      if (isAdminChat(ctx)) await reply(ctx, reports.firmware?.(ctx.match) ?? "Хабів немає.");
+    });
+    // Which owners' buildings everyone can pick in /start: born by link only, the admin opens them.
+    bot.command("public", async (ctx) => {
+      if (!isAdminChat(ctx)) return;
+      const ownership = this.deps.ownership?.();
+      if (!ownership) return;
+      const [id = "", word = ""] = ctx.match.trim().split(/\s+/);
+      const access = word === "on" ? "public" : word === "off" ? "link" : null;
+      const site = access ? ownership.setAccess(id, access) : null;
+      if (site) {
+        await reply(
+          ctx,
+          access === "public"
+            ? `✅ «${escapeHtml(site.name)}» (<code>${site.id}</code>) тепер у публічному списку: його можна обрати в /start і знайти за адресою.`
+            : `🔒 «${escapeHtml(site.name)}» (<code>${site.id}</code>) тепер доступний лише за посиланням.`,
+        );
+        return;
+      }
+      const list = ownership
+        .ownedSites()
+        .map(
+          (s) =>
+            `${s.access === "public" ? "✅" : "🔒"} <code>${s.id}</code> ${escapeHtml(s.name)}`,
+        );
+      await reply(
+        ctx,
+        [
+          "Використання: /public <code>id</code> on|off — показувати будинок власника в списку /start.",
+          list.length ? `\n${list.join("\n")}` : "\nБудинків власників ще немає.",
+        ].join("\n"),
+      );
+    });
+    // «Обслуговування» of any building, ЖК 4U too: `/pause <id> 30|60|180`, `/pause <id> off`.
+    // What it did comes as the alert of maintenance.started / .ended (channels/notifier.ts).
+    bot.command("pause", async (ctx) => {
+      if (!isAdminChat(ctx)) return;
+      const maintenance = this.deps.maintenance;
+      if (!maintenance) return;
+      const [id = "", word = ""] = ctx.match.trim().split(/\s+/);
+      const site = this.bots.get(id)?.site;
+      const minutes = Number(word);
+      if (site && word === "off") {
+        if (!maintenance.end(site.id))
+          await reply(ctx, `«${escapeHtml(site.name)}»: обслуговування й так немає.`);
+        return;
+      }
+      if (site && (MAINTENANCE_MINUTES as readonly number[]).includes(minutes)) {
+        maintenance.start(site.id, minutes as MaintenanceMinutes, ctx.from?.id ?? null);
+        return;
+      }
+      const going = [...this.bots.values()].flatMap(({ site: s }) => {
+        const row = maintenance.active(s.id);
+        return row
+          ? [`🛠 <code>${s.id}</code> ${escapeHtml(s.name)} — до ${formatHHMM(row.until, s.tz)}`]
+          : [];
+      });
+      await reply(
+        ctx,
+        [
+          `Використання: /pause <code>id</code> ${MAINTENANCE_MINUTES.join("|")} — обслуговування на стільки хвилин: світло будинку не записується й не оголошується; /pause <code>id</code> off — завершити.`,
+          going.length ? `\n${going.join("\n")}` : "\nЗараз обслуговування немає.",
+        ].join("\n"),
+      );
+    });
     bot.command("testscreenshot", async (ctx) => {
       if (!isAdminChat(ctx)) return;
       const { siteBot } = this.adminSite(conn, ctx);
@@ -1017,6 +1102,25 @@ export class TelegramChannel {
           })
           .catch(() => {});
       }
+    });
+
+    // A button of the /start picker: the person's chat follows that building.
+    bot.on("callback_query:data", async (ctx, next) => {
+      const data = ctx.callbackQuery.data;
+      if (!data.startsWith(PICK)) return next();
+      if (ctx.chat?.type !== "private") {
+        await ctx.answerCallbackQuery().catch(() => {});
+        return;
+      }
+      const target = this.bots.get(data.slice(PICK.length));
+      if (!target || target.conn !== conn || target.site.access !== "public") {
+        await ctx.answerCallbackQuery({ text: PICK_GONE_TEXT }).catch(() => {});
+        return;
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+      await this.followBuilding(ctx, target.site, (text) =>
+        ctx.editMessageText(text, SEND_OPTIONS).catch(() => {}),
+      );
     });
 
     // The claim of a hub without a building: the street, the house (→ its queue), the name.
@@ -1120,6 +1224,87 @@ export class TelegramChannel {
     });
   }
 
+  /**
+   * Plain /start in a private chat: a button per public building of the bot (✓: the ones the chat
+   * follows, else the person's own), then the Mini App's address search. `unlisted`: the building
+   * the chat has chosen when no button names it. Null: nothing to offer.
+   */
+  private picker(
+    conn: BotConn,
+    ctx: Context,
+  ): { keyboard: InlineKeyboardButton[][]; unlisted: SiteConfig | null } | null {
+    const { store } = this.deps;
+    const listed = conn.siteIds
+      .map((id) => (this.bots.get(id) as SiteBot).site)
+      .filter((site) => site.access === "public")
+      .slice(0, PICKER_MAX);
+    const msg = ctx.msg;
+    const follows = ctx.chat
+      ? store.telegram
+          .sitesOf(ctx.chat.id, msg ? topicOf(msg) : 0)
+          .filter((id) => conn.siteIds.includes(id))
+      : [];
+    const own = ctx.from ? store.telegramUsers.site(ctx.from.id) : null;
+    const chosen = follows.length > 0 ? follows : own ? [own] : [];
+    const webApp = this.home(conn).config.webApp;
+    const keyboard: InlineKeyboardButton[][] = [
+      ...listed.map((site) => [
+        {
+          text: `${chosen.includes(site.id) ? PICK_MARK : ""}${site.name}`,
+          callback_data: `${PICK}${site.id}`,
+        },
+      ]),
+      ...(webApp
+        ? [
+            [
+              {
+                text: PICK_SEARCH_BUTTON,
+                web_app: { url: `${webApp.url.replace(/\/+$/, "")}${ADDRESS_SEARCH_PATH}` },
+              },
+            ],
+          ]
+        : []),
+    ];
+    if (keyboard.length === 0) return null;
+    const current = this.bots.get(chosen.at(-1) ?? "");
+    const unlisted =
+      current && current.conn === conn && !listed.includes(current.site) ? current.site : null;
+    return { keyboard, unlisted };
+  }
+
+  /**
+   * The chat follows the building — t.me/<bot>?start=<building>, ?startgroup= for a group, a button
+   * of the /start picker: its notices come here, a person's chat keeps it as their building, the
+   * admin hears. `say` shows the answer: a reply, or the picker's message edited.
+   */
+  private async followBuilding(
+    ctx: Context,
+    site: SiteConfig,
+    say: (text: string) => Promise<unknown>,
+  ): Promise<void> {
+    const { store, clock } = this.deps;
+    const chat = ctx.chat;
+    if (!chat) return;
+    const msg = ctx.msg;
+    store.telegram.follow(site.id, chat.id, msg ? topicOf(msg) : 0, clock.now());
+    if (chat.type === "private" && ctx.from)
+      store.telegramUsers.setSite(ctx.from.id, site.id, clock.now());
+    else
+      store.telegramChats.touch(
+        {
+          chatId: chat.id,
+          type: chat.type,
+          title: "title" in chat ? (chat.title ?? null) : null,
+          ...(ctx.from ? { addedBy: ctx.from.id } : {}),
+        },
+        clock.now(),
+      );
+    await say(`${startText(site)}\n\n${followText(site)}`);
+    this.alert(site.id, `🔔 /start ${site.id}: ${describeSender(ctx)} підписався`, {
+      silent: true,
+    });
+  }
+
   private pendingClaim(userId: number): PendingClaim | null {
     const claim = this.pending.get(userId);
     if (!claim) return null;
@@ -1188,16 +1373,18 @@ export class TelegramChannel {
     name: string,
   ): Promise<void> {
     this.pending.delete(userId);
+    // The address stays with the building: its queue now, and once the admin lists it publicly
+    // the address search finds it there (an address the admin gave another building comes first).
     const site = this.deps.ownership?.()?.createBuilding(claim.hubId, userId, {
       name,
       feed: YASNO_FEEDS[0],
       group: claim.group as string,
+      address: claim.address,
     });
     if (!site) {
       await ctx.reply(CLAIM_FAILED_TEXT, SEND_OPTIONS);
       return;
     }
-    // The address gave the queue; it is the admin's to give a building in the search, not the owner's.
     const where = claim.address ? `${escapeHtml(claim.address.text)}, ` : "";
     this.alert(
       site.id,

@@ -71,6 +71,20 @@
       "when": 1795296769272,
       "tag": "0009_hub_journal",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795798640422,
+      "tag": "0010_hub_radio_firmware",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1795812951476,
+      "tag": "0011_address_maintenance",
+      "breakpoints": true
     }
   ]
 }

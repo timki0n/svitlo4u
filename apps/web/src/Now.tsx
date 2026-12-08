@@ -1,5 +1,6 @@
+import type { State } from "./api.ts";
 import { Building } from "./Building.tsx";
-import { duration, hhmm } from "./format.ts";
+import { addDays, duration, hhmm, shortDate, zoned } from "./format.ts";
 import type { Live } from "./live.ts";
 import type { BuildingMode } from "./scene3d.ts";
 import { dayPieces, pct } from "./timeline.ts";
@@ -8,6 +9,39 @@ import { ConnectionNotice, Header, Icon, LegendItem, SiteName, Split } from "./u
 /** A reading older than this is not shown (the plug sends one every ~30 s while there is power). */
 const VOLTAGE_FRESH_MS = 5 * 60_000;
 
+/**
+ * The headline, by the state the stream keeps fresh (the widget's title is re-read less often).
+ * No link with the building: its light is not known — said so, not the last «є» or «немає».
+ */
+function headline(state: State): string {
+  if (state.maintenance) return "Обслуговування";
+  if (state.power === "on") return "Світло є";
+  if (state.power === "off") return "Світла немає";
+  return state.noLink ? "Невідомо" : "Стан невідомий";
+}
+
+/** «з 14:58», «з учора, 22:10», «з 19.11, 22:10»: a building may be silent for days. */
+function sinceLabel(since: number, now: number, tz: string): string {
+  const time = hhmm(since, tz);
+  const day = zoned(since, tz).date;
+  const today = zoned(now, tz).date;
+  if (day === today) return `з ${time}`;
+  return day === addDays(today, -1) ? `з учора, ${time}` : `з ${shortDate(day)}, ${time}`;
+}
+
+/** Under the headline: how long the light is on or off; for a silent building — since when. */
+function sinceLine(state: State, now: number, tz: string): string {
+  // The owner works on the hub: the light is not followed till then.
+  if (state.maintenance)
+    return `хаба до ${hhmm(state.maintenance.until, tz)} · світло не відстежується`;
+  if (state.since === null) return "датчик ще не відповів";
+  if (state.power !== "unknown")
+    return `уже ${duration(now - state.since)} · з ${hhmm(state.since, tz)}`;
+  return state.noLink
+    ? `немає зв'язку з будинком ${sinceLabel(state.since, now, tz)}`
+    : "датчик ще не відповів";
+}
+
 export function NowScreen({ live }: { live: Live }) {
   const { site, state, widget, now } = live;
   if (!site || !state || !widget) return <NowSkeleton name={site?.name} />;
@@ -15,13 +49,17 @@ export function NowScreen({ live }: { live: Live }) {
   const today = widget.timeline.days[0];
   const emergency =
     today?.overlay === "emergency" || today?.status === "EmergencyShutdowns" || false;
+  const paused = Boolean(state.maintenance);
   const voltage =
-    state.power === "on" && state.voltage?.at && now - state.voltage.at < VOLTAGE_FRESH_MS
+    !paused &&
+    state.power === "on" &&
+    state.voltage?.at &&
+    now - state.voltage.at < VOLTAGE_FRESH_MS
       ? state.voltage
       : null;
   const low = voltage?.level === "low";
   const mode: BuildingMode = state.power === "on" ? (low ? "low" : "on") : "off";
-  const lamp = state.power === "on" ? (low ? "low" : "on") : state.power;
+  const lamp = paused ? "unknown" : state.power === "on" ? (low ? "low" : "on") : state.power;
   const updatedOn = state.schedule?.updatedOn ? Date.parse(state.schedule.updatedOn) : null;
 
   return (
@@ -33,12 +71,8 @@ export function NowScreen({ live }: { live: Live }) {
       {site.scene !== "none" && <Building mode={mode} scene={site.scene} />}
       <section className="state" aria-live="polite">
         <div className="lamp" data-power={lamp} aria-hidden="true" />
-        <h1>{widget.title}</h1>
-        <p>
-          {state.since !== null && state.power !== "unknown"
-            ? `уже ${duration(now - state.since)} · з ${hhmm(state.since, tz)}`
-            : "датчик ще не відповів"}
-        </p>
+        <h1>{headline(state)}</h1>
+        <p>{sinceLine(state, now, tz)}</p>
       </section>
 
       {emergency && (

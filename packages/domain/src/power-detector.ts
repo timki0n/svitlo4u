@@ -128,7 +128,12 @@ export type PowerReason =
   /** Hub site: the hub's plug stopped / started answering (docs/hub-protocol.md). */
   | "hub"
   /** Hub site: the hub itself lost power (no UPS, or it ran out). */
-  | "hub-reboot";
+  | "hub-reboot"
+  /**
+   * «Обслуговування» ended with the light other than before it: told as of the end (approximate:
+   * nothing during it is taken for real, the owner may have unplugged the plug).
+   */
+  | "maintenance";
 
 export type DetectorEffect =
   | {

@@ -82,6 +82,7 @@ export {
   type HubStep,
   initialHubDetectorState,
   nextHubWakeAt,
+  type PersistedHubDetector,
   persistHubDetector,
   stepHubDetector,
 } from "./hub-detector.ts";

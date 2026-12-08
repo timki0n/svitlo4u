@@ -23,6 +23,15 @@ export type HubOtaStatus = {
 /** A firmware the hub should take; `url` is absolute or a path on the report server. */
 export type HubFirmwareOffer = { version: string; url: string; size: number; sha256: string };
 
+/**
+ * The builds of the hub firmware (firmware/hub/README.md → Builds): the production one, the debug
+ * one for the hub at the bench, and the protected ones — signed and encrypted (`secure`), or the
+ * same played through with the chip's fuses kept in flash (`rehearsal`). A hub gets only images
+ * of its own build: another one may not even start on it.
+ */
+export const HUB_BUILDS = ["prod", "debug", "rehearsal", "secure"] as const;
+export type HubBuild = (typeof HUB_BUILDS)[number];
+
 export type HubReportEvent = {
   siteId: string;
   deviceId: string;
@@ -36,6 +45,11 @@ export type HubReportEvent = {
   /** The hub's own word on why it restarted itself into this boot (0.2.6+), else null. */
   why: string | null;
   fw: string | null;
+  /**
+   * Which build of the firmware it runs (0.2.7+ say it; before, every hub was production). Null:
+   * a build this core does not know — it is offered nothing.
+   */
+  build: HubBuild | null;
   paired: boolean;
   mains: HubMains;
   /** Hub uptime (s) when the current mains verdict began. */
@@ -48,8 +62,15 @@ export type HubReportEvent = {
    */
   linkGaps: number | null;
   longestGap: number | null;
-  /** The hub's alert delay, s: a silence of the plug this long is an outage (follows the signal). */
+  /**
+   * The hub's alert delay, s: a silence of the plug this long is an outage (55 s since 0.2.7; it
+   * followed the plug's signal before).
+   */
   alertDelay: number | null;
+  /** The Zigbee network's channel (0.2.7+). */
+  zbChannel: number | null;
+  /** The Zigbee radio's own counters since the boot (0.2.7+). */
+  radio: HubRadio | null;
   /** The plug's signal averaged over about a minute, dBm. */
   rssiAvg: number | null;
   /** The hub's own Wi-Fi; null from firmware before 0.2.5. */
@@ -63,6 +84,19 @@ export type HubReportEvent = {
 };
 
 export type HubSilenceEnd = "read" | "report" | "default" | "announce";
+
+/**
+ * The 802.15.4 radio's own account: sends no acknowledgement came to; waits for one that Wi-Fi cut
+ * short by taking the radio; receptions it cut short; sends put off because the channel was busy;
+ * frames that came damaged.
+ */
+export type HubRadio = {
+  noack: number;
+  ackCoex: number;
+  rxCoex: number;
+  busy: number;
+  crc: number;
+};
 
 /** One silence of the plug from the hub's journal: what the radio and Wi-Fi did meanwhile. */
 export type HubSilence = {
@@ -87,6 +121,10 @@ export type HubSilence = {
   off: boolean;
   saved: boolean;
   rssi: number | null;
+  /** The radio over its first half-minute (0.2.7+, like `failed`). */
+  radio: HubRadio | null;
+  /** Its failed reads by the Zigbee stack's status: no acknowledgement, busy, other (the last). */
+  failed: { noack: number; busy: number; other: number; last: number } | null;
 };
 
 /** The hub's Wi-Fi: the router as it hears it now, and what went wrong since the boot. */
@@ -103,6 +141,11 @@ export type HubWifi = {
   /** Reports that got no answer on either connection / that the second try saved. */
   lost: number;
   redone: number;
+  /**
+   * Requests that got no answer, by where they broke: no connection came up, the request could
+   * not be written, the reply never came. Null from firmware before 0.2.7.
+   */
+  errors: { conn: number; send: number; wait: number } | null;
 };
 
 export type HubRejectReason = "malformed" | "unknown-device" | "bad-signature" | "replay";
@@ -180,6 +223,24 @@ function parseWifi(v: unknown): HubWifi | null {
     kicks: count(o.kicks),
     lost: count(o.lost),
     redone: count(o.redone),
+    errors: isNum(o.errConn)
+      ? { conn: count(o.errConn), send: count(o.errSend), wait: count(o.errWait) }
+      : null,
+  };
+}
+
+/** Lenient: counters the core cannot read are no counters. */
+function parseRadio(v: unknown): HubRadio | null {
+  if (typeof v !== "object" || v === null) return null;
+  const o = v as Record<string, unknown>;
+  const count = (x: unknown): number => (isNum(x) && x >= 0 && x <= 1e12 ? Math.round(x) : 0);
+  if (!isNum(o.noack)) return null;
+  return {
+    noack: count(o.noack),
+    ackCoex: count(o.ackCoex),
+    rxCoex: count(o.rxCoex),
+    busy: count(o.busy),
+    crc: count(o.crc),
   };
 }
 
@@ -211,6 +272,15 @@ function parseSilences(v: unknown, up: number): HubSilence[] {
       off: o.off === true,
       saved: o.saved === true,
       rssi: numOrNull(o.rssi, -127, 20) ?? null,
+      radio: parseRadio(o),
+      failed: isNum(o.stNoack)
+        ? {
+            noack: count(o.stNoack),
+            busy: count(o.stBusy),
+            other: count(o.stOther),
+            last: count(o.stLast),
+          }
+        : null,
     });
   }
   return out;
@@ -264,7 +334,7 @@ export class HubVerifier {
       return { ok: false, reason: "bad-signature", deviceId: dev };
     }
 
-    const { v, boot, seq, up, rst, why, fw, plug, events, ota, wifi, silences } = body;
+    const { v, boot, seq, up, rst, why, fw, plug, events, ota, wifi, silences, radio } = body;
     const p = (typeof plug === "object" && plug !== null ? plug : {}) as Record<string, unknown>;
     const mains = p.mains;
     const mainsSince = numOrNull(p.since, 0, 1e9);
@@ -336,6 +406,8 @@ export class HubVerifier {
         rst,
         why: shortText(why, 64),
         fw: typeof fw === "string" ? fw.slice(0, 32) : null,
+        build:
+          body.build === undefined ? "prod" : (HUB_BUILDS.find((b) => b === body.build) ?? null),
         paired: p.paired === true,
         mains,
         mainsSince,
@@ -344,6 +416,8 @@ export class HubVerifier {
         linkGaps,
         longestGap,
         alertDelay,
+        zbChannel: numOrNull(p.ch, 11, 26) ?? null,
+        radio: parseRadio(radio),
         rssiAvg,
         wifi: parseWifi(wifi),
         events: parsedEvents,

@@ -54,6 +54,8 @@ function readable(effects: HubEffect[]) {
         ...(e.approximate ? { approximate: true } : {}),
       };
     if (e.type === "hub-silent") return { silent: sec(e.since), detected: sec(e.detectedAt) };
+    if (e.type === "hub-unknown") return { unknown: sec(e.since) };
+    if (e.type === "hub-fresh") return "fresh";
     return {
       back: sec(e.at),
       silentFrom: sec(e.silentFrom),
@@ -231,10 +233,192 @@ describe("hub detector", () => {
     ]);
   });
 
-  it("wakes once for the silence alert", () => {
+  it("wakes for the silence alert, then once more for the unknown, then no more", () => {
     const { state } = run([rep(30)]);
     expect(nextHubWakeAt(state)).toBe(s(30) + DEFAULT_HUB_DETECTOR_CONFIG.silentAlertMs);
-    const alerted = run([{ tick: 200 }], state).state;
-    expect(nextHubWakeAt(alerted)).toBeNull();
+    const alerted = run([{ tick: 150 }], state).state;
+    expect(nextHubWakeAt(alerted)).toBe(s(30) + DEFAULT_HUB_DETECTOR_CONFIG.unknownAfterMs);
+    const stale = run([{ tick: 630 }], alerted).state;
+    expect(nextHubWakeAt(stale)).toBeNull();
+    // a report starts the count again
+    expect(nextHubWakeAt(run([rep(700)], stale).state)).toBe(
+      s(700) + DEFAULT_HUB_DETECTOR_CONFIG.silentAlertMs,
+    );
+    expect(nextHubWakeAt(initialHubDetectorState())).toBeNull();
+  });
+});
+
+describe("hub detector: a long silence makes the light unknown", () => {
+  it("after 10 minutes: one effect with the time of the last report, the verdict kept", () => {
+    const { effects, state } = run([
+      rep(30),
+      { tick: 150 },
+      { tick: 629 },
+      { tick: 630 },
+      { tick: 631 },
+      { tick: 9000 },
+    ]);
+    expect(readable(effects)).toEqual([
+      { on: 0.5, detected: 30, reason: "hub" },
+      { silent: 30, detected: 150 },
+      { unknown: 30 },
+    ]);
+    expect(state).toMatchObject({ stale: true, silentAlerted: true, power: "on", since: s(0.5) });
+  });
+
+  it("one late tick tells both the alert and the unknown", () => {
+    const { effects } = run([rep(30), { tick: 4000 }]);
+    expect(readable(effects).slice(1)).toEqual([{ silent: 30, detected: 4000 }, { unknown: 30 }]);
+  });
+
+  it("the next report makes it fresh before anything else; nothing changed, no power effect", () => {
+    const { effects, state } = run([rep(30), { tick: 150 }, { tick: 630 }, rep(900)]);
+    expect(readable(effects).slice(3)).toEqual([
+      "fresh",
+      { back: 900, silentFrom: 30, rebooted: false, powerLoss: false },
+    ]);
+    expect(state).toMatchObject({ stale: false, silentAlerted: false, power: "on", since: s(0.5) });
+  });
+
+  it("an outage inside the silence still comes with its real times, after the fresh", () => {
+    const { effects, state } = run([
+      rep(30),
+      { tick: 150 },
+      { tick: 630 },
+      rep(1500, {
+        events: [
+          { up: 700.2, mains: "off" },
+          { up: 1300.4, mains: "on" },
+        ],
+        mainsSince: 1300.4,
+      }),
+    ]);
+    expect(readable(effects).slice(3)).toEqual([
+      "fresh",
+      { back: 1500, silentFrom: 30, rebooted: false, powerLoss: false },
+      { off: 700.2, detected: 1500, reason: "hub" },
+      { on: 1300.4, detected: 1500, reason: "hub" },
+    ]);
+    expect(state).toMatchObject({ stale: false, power: "on", since: s(1300.4) });
+  });
+
+  it("a hub that lost power in the silence: fresh first, then the inferred outage", () => {
+    const { effects } = run([
+      rep(30),
+      { tick: 150 },
+      { tick: 630 },
+      rep(2000, { boot: "b2", bootAt: 1980, rst: "poweron", mainsSince: 0.5 }),
+    ]);
+    expect(readable(effects).slice(3)).toEqual([
+      "fresh",
+      { off: 30, detected: 2000, reason: "hub-reboot", approximate: true },
+      { back: 2000, silentFrom: 30, rebooted: true, powerLoss: true },
+      { on: 1980.5, detected: 2000, reason: "hub-reboot" },
+    ]);
+  });
+
+  it("its own thresholds", () => {
+    const config = { silentAlertMs: 60_000, unknownAfterMs: 180_000 };
+    let state = run([rep(30)]).state;
+    expect(nextHubWakeAt(state, config)).toBe(s(90));
+    const alert = stepHubDetector(state, { type: "tick", t: s(90) }, config);
+    expect(readable(alert.effects)).toEqual([{ silent: 30, detected: 90 }]);
+    state = alert.state;
+    expect(nextHubWakeAt(state, config)).toBe(s(210));
+    expect(stepHubDetector(state, { type: "tick", t: s(209) }, config).effects).toEqual([]);
+    const unknown = stepHubDetector(state, { type: "tick", t: s(210) }, config);
+    expect(readable(unknown.effects)).toEqual([{ unknown: 30 }]);
+  });
+});
+
+describe("hub detector: silences over a core restart", () => {
+  it("both flags are saved and loaded", () => {
+    const stale = run([rep(30), { tick: 150 }, { tick: 630 }]).state;
+    const saved = persistHubDetector(stale);
+    expect(saved).toMatchObject({ silentAlerted: true, stale: true, power: "on" });
+    const restored = initialHubDetectorState(JSON.parse(JSON.stringify(saved)), s(5000));
+    expect(restored).toMatchObject({
+      silentAlerted: true,
+      stale: true,
+      power: "on",
+      since: s(0.5),
+      lastReport: { t: s(30), boot: "b1", up: 30 },
+      startedAt: s(5000),
+    });
+    const fine = initialHubDetectorState(persistHubDetector(run([rep(30)]).state));
+    expect(fine).toMatchObject({ silentAlerted: false, stale: false });
+  });
+
+  it("a state saved before the flags existed loads as not alerted and not stale", () => {
+    const old = {
+      power: "off" as const,
+      since: s(10),
+      onSinceBeforeOutage: null,
+      unverifiedOutage: null,
+      lastEsp: { t: s(30), up: 30, boot: "b1" },
+      lastPowerEvidence: null,
+    };
+    expect(initialHubDetectorState(old, s(100))).toEqual({
+      power: "off",
+      since: s(10),
+      lastReport: { t: s(30), boot: "b1", up: 30 },
+      appliedUp: null,
+      silentAlerted: false,
+      stale: false,
+      startedAt: s(100),
+    });
+  });
+
+  it("the core's own downtime is not the hub's silence: both count from the start", () => {
+    const saved = persistHubDetector(run([rep(30), rep(60)]).state);
+    // The core was down for an hour; the hub may have reported all that time.
+    const restored = initialHubDetectorState(saved, s(3660));
+    expect(nextHubWakeAt(restored)).toBe(s(3660) + DEFAULT_HUB_DETECTOR_CONFIG.silentAlertMs);
+    expect(run([{ tick: 3661 }, { tick: 3779 }], restored).effects).toEqual([]);
+    // It reports within its 30 s: nothing to tell, and the count goes on from that report.
+    const heard = run([rep(3690)], restored);
+    expect(heard.effects).toEqual([]);
+    expect(nextHubWakeAt(heard.state)).toBe(s(3690) + DEFAULT_HUB_DETECTOR_CONFIG.silentAlertMs);
+    // It stays silent: the alert 2 minutes after the start, unknown 10 minutes after it — both
+    // name the last report the core has.
+    const silent = run([{ tick: 3780 }, { tick: 4259 }, { tick: 4260 }], restored);
+    expect(readable(silent.effects)).toEqual([{ silent: 60, detected: 3780 }, { unknown: 60 }]);
+  });
+
+  it("a silence told before the restart is not told again; the unknown still comes", () => {
+    const alerted = run([rep(30), { tick: 150 }]).state;
+    const restored = initialHubDetectorState(persistHubDetector(alerted), s(400));
+    expect(nextHubWakeAt(restored)).toBe(s(400) + DEFAULT_HUB_DETECTOR_CONFIG.unknownAfterMs);
+    const { effects, state } = run([{ tick: 520 }, { tick: 1000 }], restored);
+    expect(readable(effects)).toEqual([{ unknown: 30 }]);
+    // …and the hub's return is told as usual
+    expect(readable(run([rep(1100)], state).effects)).toEqual([
+      "fresh",
+      { back: 1100, silentFrom: 30, rebooted: false, powerLoss: false },
+    ]);
+  });
+
+  it("a state saved stale stays stale: no second alert, no second unknown, fresh on a report", () => {
+    const stale = run([rep(30), { tick: 150 }, { tick: 630 }]).state;
+    const restored = initialHubDetectorState(persistHubDetector(stale), s(7200));
+    expect(restored.stale).toBe(true);
+    expect(nextHubWakeAt(restored)).toBeNull();
+    expect(run([{ tick: 7201 }, { tick: 9000 }], restored).effects).toEqual([]);
+    const { effects, state } = run(
+      [
+        rep(9100, {
+          mains: "off",
+          mainsSince: 8000,
+          events: [{ up: 8000, mains: "off" }],
+        }),
+      ],
+      restored,
+    );
+    expect(readable(effects)).toEqual([
+      "fresh",
+      { back: 9100, silentFrom: 30, rebooted: false, powerLoss: false },
+      { off: 8000, detected: 9100, reason: "hub" },
+    ]);
+    expect(state).toMatchObject({ stale: false, silentAlerted: false, power: "off" });
   });
 });

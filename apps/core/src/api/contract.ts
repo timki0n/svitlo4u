@@ -10,7 +10,7 @@ import { SCHEDULE_STATUSES } from "@svitlo/domain";
 import { z } from "zod";
 
 /** Contract version: bump the major for breaking changes (new paths under /api/v2). */
-export const API_VERSION = "1.6.0";
+export const API_VERSION = "1.8.0";
 
 const ms = z.number().describe("Unix time, ms");
 const duration = z.number().describe("Duration, ms");
@@ -19,6 +19,22 @@ const localDate = z
   .regex(/^\d{4}-\d{2}-\d{2}$/, "YYYY-MM-DD")
   .describe("Local calendar date, YYYY-MM-DD");
 const power = z.enum(["on", "off", "unknown"]);
+const noLink = z
+  .boolean()
+  .describe(
+    "true: `power` is unknown because the building has not been heard since `since` (its hub is " +
+      "without internet or off) — the light there may be on or off. false with `power` unknown: " +
+      "nothing was heard from the building yet (`since` is null)",
+  );
+const maintenance = z
+  .object({ since: ms, until: ms })
+  .nullable()
+  .describe(
+    "«Обслуговування»: the building's owner (or the admin) works on its hub or plug until `until`. " +
+      "Nothing is recorded or announced meanwhile; `power` and `since` are as they were when it " +
+      "began. Show «Обслуговування» instead of the light. At the end the light comes from the hub " +
+      "again (a change is announced like any other)",
+  );
 const scheduleStatus = z.enum(SCHEDULE_STATUSES);
 const interval = z.object({ start: ms, end: ms });
 const share = z.number().min(0).max(1);
@@ -61,7 +77,10 @@ export const Hint = z
     text: z.string().describe("Plain text"),
     html: z.string().describe("Same text with the schedule link (Telegram HTML)"),
   })
-  .describe("Plan hint for the current state: when power returns / when the next outage is");
+  .describe(
+    "Plan hint for the current state: when power returns / when the next outage is; with the " +
+      "power unknown: what the schedule says, nothing about the light itself",
+  );
 
 export const NextChange = z
   .object({
@@ -69,7 +88,7 @@ export const NextChange = z
       .enum(["outage", "restore", "window-in-progress"])
       .describe(
         "outage: next planned outage starts; restore: power is off, the planned window ends; " +
-          "window-in-progress: power is on although a planned window runs until `at`",
+          "window-in-progress: power is on (or unknown) while a planned window runs until `at`",
       ),
     at: ms,
     label: z.string().describe("e.g. «Відключення о 16:00», «Світло за графіком о 20:00»"),
@@ -80,7 +99,11 @@ export const State = z.object({
   siteId: z.string(),
   now: ms,
   power,
-  since: ms.nullable().describe("Start of the current power state"),
+  since: ms
+    .nullable()
+    .describe("Start of the current power state; with `noLink`: when the building was last heard"),
+  noLink,
+  maintenance,
   hint: Hint.nullable(),
   next: NextChange.nullable(),
   schedule: z
@@ -140,9 +163,19 @@ export const Widget = z.object({
   name: z.string(),
   now: ms,
   power,
-  since: ms.nullable(),
-  title: z.string().describe("«Світло є» / «Світла немає» / «Стан невідомий»"),
-  subtitle: z.string().nullable().describe("«уже 3 год. 20 хв.»"),
+  since: ms.nullable().describe("As in the state"),
+  noLink,
+  maintenance,
+  title: z
+    .string()
+    .describe("«Світло є» / «Світла немає» / «Стан невідомий» / «Обслуговування хаба»"),
+  subtitle: z
+    .string()
+    .nullable()
+    .describe(
+      "«уже 3 год. 20 хв.»; with `noLink`: «немає зв'язку з 14:58» (since when); with " +
+        "`maintenance`: «до 14:30»",
+    ),
   hint: z.string().nullable(),
   next: NextChange.nullable(),
   timeline: z.object({
@@ -409,7 +442,9 @@ export const routes = {
     summary: "Live updates (Server-Sent Events)",
     description:
       "text/event-stream. On connect: `state` (same body as /state). Then: `state` after every " +
-      "change, `power` {state, at, detectedAt, approximate}, `false-alarm` {outageStartedAt}, " +
+      "change (also when the building falls silent and `power` becomes unknown with `noLink`, " +
+      "and when it is heard again: no `power` event for these), " +
+      "`power` {state, at, detectedAt, approximate}, `false-alarm` {outageStartedAt}, " +
       "`schedule` {kind, title, body, …}, `reminder` {kind, leadMinutes, start, end, power}, " +
       "`voltage` {t, voltage}, `voltage-alert` {kind: low|high, critical, voltage, since} " +
       "(below 190 V or from 245 V, confirmed within a minute; critical: below 170 V, possibly as " +

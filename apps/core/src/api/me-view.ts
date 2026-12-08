@@ -40,10 +40,22 @@ export type OwnedChat = {
  * sites.yaml (ЖК 4U, which has no hub).
  */
 export type OwnedBuilding = {
-  site: { id: string; name: string; access: "public" | "link"; renamable: boolean };
-  /** The light there now. */
+  site: {
+    id: string;
+    name: string;
+    access: "public" | "link";
+    /** Its owner created it in the bot: its name and its address are theirs to change. */
+    renamable: boolean;
+    /** The address its owner gave («вул. Хрещатик, 22»); null when none was kept. */
+    address: string | null;
+    /** Its queue of outages («12.1»). */
+    group: string;
+  };
+  /** The light there now (with `maintenance`: as it was when that began). */
   power: "on" | "off" | "unknown";
   since: number | null;
+  /** «Обслуговування»: nothing is recorded or announced until `until`. */
+  maintenance: { since: number; until: number } | null;
   /** The person's hub there (its status, release), null for a building without one. */
   hub: { id: string; status: HubStatus } | null;
   chats: OwnedChat[];

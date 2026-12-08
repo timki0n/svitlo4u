@@ -76,6 +76,26 @@ export type AddressItem = { id: number; name: string };
 /** What is at an address: its queue, and Світло4U's building there (public ones only). */
 export type AddressLookup = { group: string | null; site: { id: string; name: string } | null };
 export type AddressPick = { street: number; house: number; streetName: string; houseName: string };
+/** An address the admin gave a building; `duplicate`: it has it twice (YASNO's older ids). */
+export type AddressLink = {
+  street: number;
+  house: number;
+  text: string;
+  createdAt: number;
+  duplicate: boolean;
+};
+/** The admin's view (#/addresses): buildings and the addresses the search finds them by. */
+export type AddressBook = {
+  buildings: {
+    id: string;
+    name: string;
+    /** null: the building is gone (no longer configured). */
+    access: "public" | "link" | null;
+    /** The address its owner gave in the bot (a public one is found there too). */
+    own: string | null;
+    addresses: AddressLink[];
+  }[];
+};
 
 const site = (id: string) => `/api/v1/sites/${encodeURIComponent(id)}`;
 const q = (text: string) => encodeURIComponent(text.trim());
@@ -114,6 +134,16 @@ export const api = {
     signed<Me>("POST", `/api/v1/me/chats/${chatId}/feed`, { threadId, on }),
   removeChat: (chatId: number, threadId: number) =>
     signed<Me>("POST", `/api/v1/me/chats/${chatId}/remove`, { threadId }),
+  // my building moved: its address and the queue YASNO gives it
+  moveBuilding: (siteId: string, address: AddressPick) =>
+    signed<Me>("PUT", `/api/v1/me/buildings/${encodeURIComponent(siteId)}/address`, address),
+  // «Обслуговування»: nothing my hub reports is recorded or announced till then
+  startMaintenance: (siteId: string, minutes: 30 | 60 | 180) =>
+    signed<Me>("POST", `/api/v1/me/buildings/${encodeURIComponent(siteId)}/maintenance`, {
+      minutes,
+    }),
+  endMaintenance: (siteId: string) =>
+    signed<Me>("DELETE", `/api/v1/me/buildings/${encodeURIComponent(siteId)}/maintenance`),
   addFavorite: (siteId: string) => signed<Me>("POST", "/api/v1/me/favorites", { siteId }),
   removeFavorite: (siteId: string) =>
     signed<Me>("DELETE", `/api/v1/me/favorites/${encodeURIComponent(siteId)}`),
@@ -125,8 +155,13 @@ export const api = {
       `/api/v1/addresses/houses?street=${street}&q=${q(text)}`,
       signal,
     ),
-  lookup: (street: number, house: number, signal?: AbortSignal) =>
-    get<AddressLookup>(`/api/v1/addresses/lookup?street=${street}&house=${house}`, signal),
+  // With the names too: YASNO gives its streets and houses new ids now and then, the names stay.
+  lookup: (address: AddressPick, signal?: AbortSignal) =>
+    get<AddressLookup>(
+      `/api/v1/addresses/lookup?street=${address.street}&house=${address.house}` +
+        `&streetName=${q(address.streetName)}&houseName=${q(address.houseName)}`,
+      signal,
+    ),
   sendRequest: (
     address: AddressPick,
     has: { canAdmin: boolean; sparePhone: boolean; routerOk: boolean; wantsVoltage: boolean },
@@ -139,4 +174,7 @@ export const api = {
     }),
   attachAddress: (siteId: string, address: AddressPick) =>
     signed<{ ok: true }>("POST", "/api/v1/admin/addresses", { siteId, ...address }),
+  addressBook: () => signed<AddressBook>("GET", "/api/v1/admin/addresses"),
+  removeAddress: (street: number, house: number) =>
+    signed<AddressBook>("DELETE", `/api/v1/admin/addresses/${street}/${house}`),
 };

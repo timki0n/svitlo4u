@@ -1,5 +1,13 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { api, type Me, type MyBuilding, type OwnedChat } from "./api.ts";
+import { AddressSearch } from "./AddressSearch.tsx";
+import {
+  type AddressPick,
+  ApiError,
+  api,
+  type Me,
+  type MyBuilding,
+  type OwnedChat,
+} from "./api.ts";
 import { duration, hhmm } from "./format.ts";
 import { forgetRecent, type Live, recentSites, type SiteRef } from "./live.ts";
 import { inMiniApp, openTelegramLink } from "./telegram.ts";
@@ -14,7 +22,12 @@ const NAME_MAX = 60;
 const RECENT_SHOWN = 4;
 
 type Power = "on" | "off" | "unknown";
-type Light = { power: Power; since: number | null };
+type Light = {
+  power: Power;
+  since: number | null;
+  /** «Обслуговування»: said instead of the light. */
+  maintenance?: { since: number; until: number } | null;
+};
 
 /** #/my/<id>: one of my buildings, its hub and chats; #/my: the list. */
 function managedId(): string | null {
@@ -89,7 +102,7 @@ export function MineScreen({ live, back }: { live: Live; back: string }) {
   // the core's clock: the hub's report time is the core's (the screen re-renders with the tick)
   const now = Date.now() + live.skew;
   const shownLight: Light | null = live.state
-    ? { power: live.state.power, since: live.state.since }
+    ? { power: live.state.power, since: live.state.since, maintenance: live.state.maintenance }
     : null;
 
   if (managing) {
@@ -145,7 +158,8 @@ function MineList({
   const listed = new Set([site?.id, ...ownedIds, ...favorites.map((f) => f.id)]);
   const recents = recent.filter((r) => !listed.has(r.id)).slice(0, RECENT_SHOWN);
   const lights = useLights([...favorites, ...recents].map((s) => s.id));
-  const shownSilence = silence(shownOwned, now);
+  // «Обслуговування»: the owner works on the hub, its silence is no trouble.
+  const shownSilence = shownOwned?.maintenance ? null : silence(shownOwned, now);
   const atHand = favorites.length > 0 && recents.length > 0;
 
   return (
@@ -196,7 +210,7 @@ function MineList({
           </h2>
           <div className="mine-list">
             {others.map((building) => {
-              const quiet = silence(building, now);
+              const quiet = building.maintenance ? null : silence(building, now);
               return (
                 <BuildingRow
                   key={building.site.id}
@@ -261,7 +275,11 @@ function useLights(ids: string[]): Record<string, Light> {
     const stop = whileSeen(() => {
       for (const id of key.split(",")) {
         api.state(id, ctrl.signal).then(
-          (s) => setLights((was) => ({ ...was, [id]: { power: s.power, since: s.since } })),
+          (s) =>
+            setLights((was) => ({
+              ...was,
+              [id]: { power: s.power, since: s.since, maintenance: s.maintenance },
+            })),
           (e: unknown) => {
             if (!ctrl.signal.aborted) console.error(e);
           },
@@ -296,7 +314,8 @@ function troubleLine(quiet: Silence, now: number): string | null {
 const SILENT_NOTE =
   "Немає інтернету або хаб вимкнувся. Світло тут невідоме, доки він не повернеться.";
 
-function lightText({ power, since }: Light): string {
+function lightText({ power, since, maintenance }: Light): string {
+  if (maintenance) return `Обслуговування · до ${hhmm(maintenance.until, TZ)}`;
   const word = power === "on" ? "Світло є" : power === "off" ? "Світла немає" : "Світло невідоме";
   return since !== null && power !== "unknown" ? `${word} · з ${hhmm(since, TZ)}` : word;
 }
@@ -341,7 +360,7 @@ function BuildingRow({
     <div className="mine-row">
       <a className="mine-open" href={href}>
         <span className="mine-tile" aria-hidden="true">
-          <House power={light?.power ?? "unknown"} />
+          <House power={light?.maintenance ? "unknown" : (light?.power ?? "unknown")} />
         </span>
         <span className="mine-text">
           <span className="mine-name">{name}</span>
@@ -489,6 +508,8 @@ function BuildingScreen({
   const { site, hub } = building;
   const quiet = silence(building, now);
   const shown = light ?? building;
+  // «Обслуговування»: said in place of the light, and the hub's silence is no trouble meanwhile.
+  const heroQuiet = shown.maintenance ? null : quiet;
   const status = hub?.status ?? null;
 
   return (
@@ -496,15 +517,18 @@ function BuildingScreen({
       {header}
       <div className="manage-hero">
         <span className="manage-tile" aria-hidden="true">
-          <House power={quiet === null ? shown.power : "unknown"} size={42} />
+          <House
+            power={heroQuiet === null && !shown.maintenance ? shown.power : "unknown"}
+            size={42}
+          />
         </span>
         <div className="manage-head">
           <h1 className="title">{site.name}</h1>
-          {quiet === null ? (
+          {heroQuiet === null ? (
             <span className="manage-state">{lightText(shown)}</span>
           ) : (
             <span className="manage-state" data-warn="">
-              {troubleLine(quiet, now)}
+              {troubleLine(heroQuiet, now)}
             </span>
           )}
         </div>
@@ -545,6 +569,8 @@ function BuildingScreen({
           </button>
         </form>
       )}
+
+      {site.renamable && <Address building={building} onChange={onChange} />}
 
       {hub && status && (
         <section className="mine-group" aria-labelledby="manage-hub">
@@ -603,6 +629,8 @@ function BuildingScreen({
         </section>
       )}
 
+      <Maintenance building={building} onChange={onChange} />
+
       <Chats building={building} onChange={onChange} />
 
       {hub && (
@@ -624,6 +652,185 @@ function BuildingScreen({
         </p>
       )}
     </main>
+  );
+}
+
+/**
+ * The building's address (the one its owner gave when claiming the hub): its queue comes from it,
+ * and a public building is found by it. A move changes both.
+ */
+function Address({ building, onChange }: { building: MyBuilding; onChange: (me: Me) => void }) {
+  const [changing, setChanging] = useState(false);
+  const [pick, setPick] = useState<AddressPick | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { site } = building;
+
+  const save = async (address: AddressPick) => {
+    setBusy(true);
+    setError(null);
+    try {
+      onChange(await api.moveBuilding(site.id, address));
+      setChanging(false);
+      setPick(null);
+    } catch (e) {
+      console.error(e);
+      setError(
+        e instanceof ApiError && e.status === 422
+          ? "YASNO не знає черги цього будинку. Спробуйте інший номер."
+          : "Не вдалося змінити адресу. Спробуйте ще раз.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="mine-group" aria-labelledby="manage-address">
+      <h2 className="small-label" id="manage-address">
+        Адреса
+      </h2>
+      {!changing ? (
+        <div className="mine-list">
+          <div className="mine-row">
+            <span className="mine-tile" data-size="sm" aria-hidden="true">
+              <Icon name="pin" color="var(--muted)" />
+            </span>
+            <span className="mine-text">
+              <span className="mine-name">{site.address ?? "Адресу не вказано"}</span>
+              <span className="mine-line">черга {site.group}</span>
+            </span>
+            <button
+              className="button"
+              data-kind="quiet"
+              type="button"
+              onClick={() => {
+                setChanging(true);
+                setError(null);
+              }}
+            >
+              Змінити
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <AddressSearch onPick={setPick} label="Нова адреса" />
+          <div className="hub-actions">
+            <button
+              className="button"
+              data-kind="primary"
+              type="button"
+              disabled={busy || !pick}
+              onClick={() => pick && void save(pick)}
+            >
+              Зберегти адресу
+            </button>
+            <button
+              className="button"
+              type="button"
+              onClick={() => {
+                setChanging(false);
+                setPick(null);
+                setError(null);
+              }}
+            >
+              Скасувати
+            </button>
+          </div>
+          <p className="muted mine-note">
+            Черга відключень береться з адреси: після переїзду графік буде вже нової черги.
+          </p>
+        </>
+      )}
+      {error && (
+        <p className="warn-line" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * «Обслуговування»: before unplugging the plug, moving the hub or changing the router — nothing
+ * is recorded or announced till its end; then the light comes from the hub again.
+ */
+function Maintenance({ building, onChange }: { building: MyBuilding; onChange: (me: Me) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const id = building.site.id;
+  const pause = building.maintenance;
+
+  const run = async (call: () => Promise<Me>) => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      onChange(await call());
+    } catch (e) {
+      console.error(e);
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const start = (minutes: 30 | 60 | 180) => void run(() => api.startMaintenance(id, minutes));
+
+  return (
+    <section className="mine-group" aria-labelledby="manage-pause">
+      <h2 className="small-label" id="manage-pause">
+        Обслуговування
+      </h2>
+      <div className="mine-list">
+        <div className="mine-more">
+          {pause ? (
+            <>
+              <p>Триває до {hhmm(pause.until, TZ)}: сповіщень немає, відключення не записуються.</p>
+              <p className="muted">
+                Після нього стан світла знову береться з хаба. Якщо він інший, ніж був до
+                обслуговування, підписники отримають звичайне сповіщення.
+              </p>
+              <div className="hub-actions">
+                <button
+                  className="button"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void run(() => api.endMaintenance(id))}
+                >
+                  Завершити
+                </button>
+                <button className="button" type="button" disabled={busy} onClick={() => start(30)}>
+                  Ще 30 хв
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="muted">
+                Перш ніж вийняти розетку, переставити хаб чи міняти роутер: поки триває
+                обслуговування, сповіщень немає, а відключення не записуються.
+              </p>
+              <div className="hub-actions">
+                <button className="button" type="button" disabled={busy} onClick={() => start(30)}>
+                  30 хв
+                </button>
+                <button className="button" type="button" disabled={busy} onClick={() => start(60)}>
+                  1 год
+                </button>
+                <button className="button" type="button" disabled={busy} onClick={() => start(180)}>
+                  3 год
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      {failed && (
+        <p className="warn-line" role="alert">
+          Не вдалося. Спробуйте ще раз.
+        </p>
+      )}
+    </section>
   );
 }
 

@@ -4,12 +4,30 @@
 import {
   type DaySchedule,
   DEFAULT_BEHAVIOR,
+  formatHHMM,
   nearestOutageMessage,
   nearestRestoreMessage,
   type PlanContext,
   type PowerState,
+  planWindows,
+  scheduleLink,
 } from "@svitlo/domain";
 import type { SiteConfig } from "../sites-config.ts";
+
+/**
+ * The plan while the light is not known: what the schedule says of now and of what is next, and
+ * nothing that takes the light for granted («світло може зникнути», «мало відбутися»).
+ */
+function scheduleOnlyMessage(ctx: PlanContext, now: number): string {
+  const running =
+    ctx.today.status === "EmergencyShutdowns"
+      ? undefined
+      : planWindows(ctx, now).find((w) => w.start <= now && now < w.end);
+  if (running) {
+    return `За ${scheduleLink(ctx, "графіком")} зараз відключення до ${formatHHMM(running.end, ctx.tz)}.`;
+  }
+  return nearestOutageMessage(ctx, now);
+}
 
 export type SiteSchedule = {
   today: DaySchedule;
@@ -23,12 +41,20 @@ export type SiteSchedule = {
 export type SiteState = {
   siteId: string;
   power: PowerState;
-  /** Start of the current power state (null when unknown). */
+  /**
+   * Start of the current power state. With `unknown`: when the building was last heard (its hub
+   * went silent), or null when nothing was heard from it yet.
+   */
   since: number | null;
   schedule: SiteSchedule | null;
   lastEspAt: number | null;
   lastPlugAt: number | null;
   lastVoltage: number | null;
+  /**
+   * «Обслуговування» (services/maintenance.ts): shown instead of the light until `until`; `power`
+   * and `since` meanwhile are what was shown when it began.
+   */
+  maintenance: { since: number; until: number } | null;
 };
 
 export class SiteStateStore {
@@ -51,6 +77,7 @@ export class SiteStateStore {
       lastEspAt: null,
       lastPlugAt: null,
       lastVoltage: null,
+      maintenance: null,
     });
   }
 
@@ -101,7 +128,10 @@ export class SiteStateStore {
     const onSince = state.power === "on" ? state.since : null;
     return {
       restore: nearestRestoreMessage(ctx, now),
-      outage: nearestOutageMessage(ctx, now, onSince),
+      outage:
+        state.power === "unknown"
+          ? scheduleOnlyMessage(ctx, now)
+          : nearestOutageMessage(ctx, now, onSince),
     };
   }
 }

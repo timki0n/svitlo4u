@@ -12,7 +12,7 @@ import { loadConfig } from "../config.ts";
 import type { CoreEvents } from "../runtime/bus.ts";
 import { ManualClock } from "../runtime/clock.ts";
 import type { ScheduleImages } from "../services/images.ts";
-import { powerLabel } from "./messages.ts";
+import { powerLabel, statusText } from "./messages.ts";
 import { PLUG_SILENT_ALERT_MS, STARTUP_ALERT_DELAY_MS, ZIGBEE_START_ALERT_MS } from "./notifier.ts";
 import { PHOTO_ATTEMPTS, SEND_HOLD_MAX_MS, webhookSecret } from "./telegram.ts";
 
@@ -472,6 +472,38 @@ describe("Telegram commands (webhook)", () => {
     );
   });
 
+  it("/status of a building with no link says so: neither «є» nor «немає», and since when", async () => {
+    const { core: c, tg } = await start(LIVE_CHATS);
+    // Its hub was last heard at 09:35 (Kyiv), 2 h 25 min ago.
+    c.state.update("4u", { power: "unknown", since: T0 - 145 * 60_000 });
+    await postUpdate(c, message(group, "/status"));
+    await vi.waitFor(() => expect(tg.sentTo(-1001)).toHaveLength(1));
+    const text = String(tg.sentTo(-1001)[0]?.payload.text);
+    expect(text).toMatch(
+      /^❔ Стан світла невідомий: немає зв'язку з будинком з 09:35 \(уже 2 год\. 25 хв\.\)\.\n/,
+    );
+    expect(text).not.toMatch(/світло є|світла немає/);
+
+    // The light becoming unknown, and known again, is no power notice: nothing more is sent.
+    await flush(c);
+    const sent = tg.sent().length;
+    c.bus.emit("hub.unknown", { siteId: "4u", deviceId: "hub-1", since: T0 - 145 * 60_000 });
+    c.bus.emit("hub.fresh", { siteId: "4u", deviceId: "hub-1" });
+    await flush(c);
+    expect(tg.sent()).toHaveLength(sent);
+
+    const plan = { restore: "(restore)", outage: "Найближче відключення о 16:00" };
+    const base = { now: T0, plan, linkUrl: "https://svitlo4u.info" };
+    expect(statusText({ ...base, power: "unknown", since: T0 - 145 * 60_000 })).toBe(
+      "❔ Стан світла невідомий: немає зв'язку з будинком з 09:35 (уже 2 год. 25 хв.).\n" +
+        "Найближче відключення о 16:00",
+    );
+    // Nothing was ever heard from the building: the old wording.
+    expect(statusText({ ...base, power: "unknown", since: null })).toBe(
+      "❔ Стан світла поки невідомий: датчик ще не відповів.\nНайближче відключення о 16:00",
+    );
+  });
+
   it("/today and /tomorrow use the schedule in memory; an emergency day lists its own last schedule", async () => {
     const { core: c, tg } = await start(LIVE_CHATS);
     await vi.waitFor(() => expect(c.state.get("4u").schedule).not.toBeNull());
@@ -873,6 +905,16 @@ describe("SSE", () => {
     expect(buffer).toMatch(/event: power\ndata: \{"state":"off","at":\d+/);
     c.bus.emit("voltage.sample", { siteId: "4u", t: T0, voltage: 229.5 });
     await readUntil(/event: voltage\n/);
+
+    // The building's hub is silent for long, then heard again: a fresh state, no power event.
+    buffer = "";
+    c.state.update("4u", { power: "unknown", since: T0 - 600_000 });
+    c.bus.emit("hub.unknown", { siteId: "4u", deviceId: "hub-1", since: T0 - 600_000 });
+    await readUntil(/event: state\ndata: .*"power":"unknown".*"noLink":true.*\n\n/);
+    c.state.update("4u", { power: "on", since: T0 - 3_600_000 });
+    c.bus.emit("hub.fresh", { siteId: "4u", deviceId: "hub-1" });
+    await readUntil(/event: state\ndata: .*"power":"on".*"noLink":false.*\n\n/);
+    expect(buffer).not.toMatch(/event: power\n/);
 
     abort.abort();
     await vi.waitFor(() => expect(c.sse.count).toBe(0));

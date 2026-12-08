@@ -10,7 +10,11 @@ import { type Core, startCore } from "./app.ts";
 import {
   CLAIM_BAD_CODE_TEXT,
   CLAIM_TAKEN_TEXT,
+  followText,
+  PICK_GONE_TEXT,
+  pickText,
   SUB_ADMINS_ONLY_TEXT,
+  startText,
 } from "./channels/messages.ts";
 import { webhookSecret } from "./channels/telegram.ts";
 import { loadConfig } from "./config.ts";
@@ -46,9 +50,34 @@ sites:
       webApp: { url: "https://svitlo4u.test" }
 `;
 
+/** More buildings for the /start picker: a public one on the same bot, one on a bot of its own. */
+const MORE_SITES = `
+  - id: dim-2
+    name: Другий дім
+    yasno: { region: 25, dso: 902, group: "3.2" }
+    devices:
+      - { id: esp-dim-2, kind: esp, transport: udp, secretEnv: ESP_4U_SECRET }
+    telegram:
+      botTokenEnv: TG_4U_TOKEN
+      adminChatId: ${ADMIN}
+      shadow: false
+  - id: other
+    name: Дім з іншим ботом
+    yasno: { region: 25, dso: 902, group: "5.1" }
+    devices:
+      - { id: esp-other, kind: esp, transport: udp, secretEnv: ESP_4U_SECRET }
+    telegram:
+      botTokenEnv: TG_OTHER_TOKEN
+      shadow: false
+      commands: false
+`;
+
 type Call = { method: string; payload: Record<string, unknown> };
 
-/** YASNO's address search: one street, two houses, the first in queue 19.1. */
+/**
+ * YASNO's address search: one street, two houses, the first in queue 19.1 (and a house 40860 in
+ * queue 7.2 that the search does not list, for a building that moves).
+ */
 async function fakeYasnoAddresses(url: string): Promise<Response> {
   if (url.includes("/addresses/v2/streets"))
     return Response.json(url.includes("query=") ? [{ id: 997, value: "вул. Хрещатик" }] : []);
@@ -57,8 +86,11 @@ async function fakeYasnoAddresses(url: string): Promise<Response> {
       { id: 40856, value: "1/2" },
       { id: 40858, value: "10,12" },
     ]);
-  if (url.includes("/addresses/v2/group"))
-    return Response.json(url.includes("houseId=40856") ? { group: 19, subgroup: 1 } : {});
+  if (url.includes("/addresses/v2/group")) {
+    if (url.includes("houseId=40856")) return Response.json({ group: 19, subgroup: 1 });
+    if (url.includes("houseId=40860")) return Response.json({ group: 7, subgroup: 2 });
+    return Response.json({});
+  }
   return new Response("{}", { status: 500 });
 }
 
@@ -102,10 +134,15 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function start(clock = new ManualClock(T0), tg = fakeTelegram(), extra4u = "") {
+async function start(
+  clock = new ManualClock(T0),
+  tg = fakeTelegram(),
+  extra4u = "",
+  moreSites = "",
+) {
   writeFileSync(
     join(dir, "sites.yaml"),
-    SITES.replace("    scene: 4u\n", `    scene: 4u\n${extra4u}`),
+    SITES.replace("    scene: 4u\n", `    scene: 4u\n${extra4u}`) + moreSites,
   );
   core = await startCore(
     {
@@ -116,7 +153,12 @@ async function start(clock = new ManualClock(T0), tg = fakeTelegram(), extra4u =
     },
     {
       clock,
-      env: { ESP_4U_SECRET: "s", TG_4U_TOKEN: TOKEN, FIRMWARE_REPO: "off" },
+      env: {
+        ESP_4U_SECRET: "s",
+        TG_4U_TOKEN: TOKEN,
+        TG_OTHER_TOKEN: "456:other-test-token",
+        FIRMWARE_REPO: "off",
+      },
       fetch: fakeYasnoAddresses,
       listen: false,
       images: null,
@@ -149,17 +191,17 @@ const message = (chat: { id: number; type: string }, from: number, text: string)
       : {}),
   },
 });
-const press = (from: number, data: string) => ({
+const dm = (id: number) => ({ id, type: "private" });
+const press = (from: number, data: string, chat: { id: number; type: string } = dm(from)) => ({
   update_id: updateId++,
   callback_query: {
     id: `cb${updateId}`,
     from: user(from),
     chat_instance: "x",
     data,
-    message: { message_id: 99, date: 0, chat: { id: from, type: "private" }, text: "…" },
+    message: { message_id: 99, date: 0, chat, text: "…" },
   },
 });
-const dm = (id: number) => ({ id, type: "private" });
 
 async function post(c: Core, update: object) {
   const r = await c.app.inject({
@@ -308,9 +350,11 @@ describe("hub owners (integration)", () => {
     expect(c.store.telegram.sitesOf(OWNER)).toEqual([id]);
     expect(c.store.telegramUsers.site(OWNER)).toBe(id);
 
-    // Plain /start in the owner's chat now talks about the building.
+    // Plain /start in the owner's chat names the building; only by its link, it gets no button.
     await post(c, message(dm(OWNER), OWNER, "/start"));
-    expect(tg.lastTo(OWNER)?.payload.text).toContain("Дім на Оболоні");
+    expect(tg.lastTo(OWNER)?.payload.text).toContain("Зараз ваш будинок: «Дім на Оболоні»");
+    expect(keys()).toContain("pick:4u");
+    expect(keys()).not.toContain(`pick:${id}`);
   });
 
   it("the sticker belongs to whoever has the hub: another scan is refused, a wrong code too", async () => {
@@ -624,6 +668,107 @@ describe("hub owners (integration)", () => {
     });
   });
 
+  it("an address the admin gave stays found after YASNO gives its street and house new ids", async () => {
+    const { core: c, clock } = await start();
+    const attach = (street: number, house: number) =>
+      c.app.inject({
+        method: "POST",
+        url: "/api/v1/admin/addresses",
+        headers: { authorization: `tma ${initData(ADMIN, clock.now())}` },
+        payload: { siteId: "4u", street, house, streetName: "вул. Хрещатик", houseName: "1/2" },
+      });
+    const siteAt = async (query: string) =>
+      (await c.app.inject({ method: "GET", url: `/api/v1/addresses/lookup?${query}` })).json().site;
+    const names = (street: string, house: string) =>
+      `streetName=${encodeURIComponent(street)}&houseName=${encodeURIComponent(house)}`;
+
+    expect((await attach(997, 40856)).json()).toEqual({ ok: true });
+    // YASNO renumbered: the old ids find nothing, the names still find 4U (case and spaces aside).
+    expect(await siteAt("street=181&house=9263")).toBeNull();
+    expect(await siteAt(`street=181&house=9263&${names("вул. Хрещатик", "1/2")}`)).toEqual({
+      id: "4u",
+      name: "ЖК 4U",
+    });
+    expect(await siteAt(`street=181&house=9263&${names("Вул.  ХРЕЩАТИК", "1 / 2")}`)).toEqual({
+      id: "4u",
+      name: "ЖК 4U",
+    });
+    expect(await siteAt(`street=181&house=9264&${names("вул. Хрещатик", "13")}`)).toBeNull();
+    // Given again under the new ids, the address keeps one row, not one per numbering.
+    expect((await attach(181, 9263)).json()).toEqual({ ok: true });
+    expect(c.store.siteAddresses.list().map((r) => [r.streetId, r.houseId, r.siteId])).toEqual([
+      [181, 9263, "4u"],
+    ]);
+  });
+
+  it("«Адреси будинків»: the admin sees every building's addresses and removes a repeated one", async () => {
+    const { core: c, tg, clock } = await start();
+    const as = (userId: number) => ({ authorization: `tma ${initData(userId, clock.now())}` });
+    const book = (headers: Record<string, string> = {}) =>
+      c.app.inject({ method: "GET", url: "/api/v1/admin/addresses", headers });
+    const remove = (userId: number, street: number, house: number) =>
+      c.app.inject({
+        method: "DELETE",
+        url: `/api/v1/admin/addresses/${street}/${house}`,
+        headers: as(userId),
+      });
+
+    expect((await book()).statusCode).toBe(401);
+    expect((await book(as(OWNER))).json()).toEqual({ error: "admins_only" });
+    expect((await remove(OWNER, 195, 8822)).statusCode).toBe(403);
+    // A public building without an address yet is listed too.
+    expect((await book(as(ADMIN))).json()).toEqual({
+      buildings: [{ id: "4u", name: "ЖК 4U", access: "public", own: null, addresses: [] }],
+    });
+
+    // One address under YASNO's two numberings, as the server kept it before the fix, and a
+    // private house given one by hand (the search never shows it).
+    const naumova = "вул. Генерала Наумова, 1";
+    c.store.siteAddresses.attach("4u", { streetId: 195, houseId: 8822, text: naumova }, T0);
+    c.store.siteAddresses.attach("4u", { streetId: 181, houseId: 8828, text: naumova }, T0 + 1);
+    const { site } = await claim(c, tg, "Дім");
+    const kreshchatyk = { streetId: 997, houseId: 40856, text: "вул. Хрещатик, 1/2" };
+    c.store.siteAddresses.attach(site.id, kreshchatyk, T0);
+    const twice = { text: naumova, duplicate: true };
+    expect((await book(as(ADMIN))).json()).toEqual({
+      buildings: [
+        {
+          id: "4u",
+          name: "ЖК 4U",
+          access: "public",
+          own: null,
+          addresses: [
+            { street: 195, house: 8822, createdAt: T0, ...twice },
+            { street: 181, house: 8828, createdAt: T0 + 1, ...twice },
+          ],
+        },
+        {
+          id: site.id,
+          name: "Дім",
+          access: "link",
+          // The address its owner gave when claiming the hub stays with it.
+          own: "вул. Хрещатик, 1/2",
+          addresses: [
+            { street: 997, house: 40856, text: kreshchatyk.text, createdAt: T0, duplicate: false },
+          ],
+        },
+      ],
+    });
+
+    const after = (await remove(ADMIN, 195, 8822)).json();
+    expect(after.buildings[0].addresses).toEqual([
+      { street: 181, house: 8828, text: naumova, createdAt: T0 + 1, duplicate: false },
+    ]);
+    // Removing again changes nothing; the address left still finds 4U under today's ids.
+    expect((await remove(ADMIN, 195, 8822)).json()).toEqual(after);
+    const names = `streetName=${encodeURIComponent("вул. Генерала Наумова")}&houseName=1`;
+    const lookup = await c.app.inject({
+      method: "GET",
+      url: `/api/v1/addresses/lookup?street=181&house=9263&${names}`,
+    });
+    expect(lookup.json().site).toEqual({ id: "4u", name: "ЖК 4U" });
+  });
+
   it("a private building is never found by its address, nor given one by the admin", async () => {
     const { core: c, tg, clock } = await start();
     const { site } = await claim(c, tg, "Дім");
@@ -644,6 +789,90 @@ describe("hub owners (integration)", () => {
     // Even with the address in the table (by hand), the search keeps it to itself.
     c.store.siteAddresses.attach(site.id, { streetId: 997, houseId: 40856, text: "x" }, T0);
     expect(await lookup()).toEqual({ group: "19.1", site: null });
+  });
+
+  it("the claim's address stays with the building: found once it is public, changed when it moves", async () => {
+    const { core: c, tg, clock } = await start();
+    const { site } = await claim(c, tg, "Дім");
+    expect(site.address).toEqual({ text: "вул. Хрещатик, 1/2", streetId: 997, houseId: 40856 });
+    expect(c.store.sites.get(site.id)).toMatchObject({
+      address: "вул. Хрещатик, 1/2",
+      streetId: 997,
+      houseId: 40856,
+    });
+    const siteAt = async (query: string) =>
+      (await c.app.inject({ method: "GET", url: `/api/v1/addresses/lookup?${query}` })).json().site;
+    const names = `streetName=${encodeURIComponent("вул. Хрещатик")}&houseName=${encodeURIComponent("1/2")}`;
+
+    // Only by its link: the search keeps it to itself.
+    expect(await siteAt("street=997&house=40856")).toBeNull();
+    // Listed by the admin: found by its own address, under YASNO's ids and by its names alike.
+    c.ownership.setAccess(site.id, "public");
+    expect(await siteAt("street=997&house=40856")).toEqual({ id: site.id, name: "Дім" });
+    expect(await siteAt(`street=181&house=9263&${names}`)).toEqual({ id: site.id, name: "Дім" });
+
+    const move = (userId: number, house: number, houseName: string) =>
+      c.app.inject({
+        method: "PUT",
+        url: `/api/v1/me/buildings/${site.id}/address`,
+        headers: { authorization: `tma ${initData(userId, clock.now())}` },
+        payload: { street: 997, house, streetName: "вул. Хрещатик", houseName },
+      });
+    // Not someone else's to move, and not to a house YASNO has no queue for.
+    expect((await move(ADMIN, 40860, "5")).json()).toEqual({ error: "not_yours" });
+    expect((await move(OWNER, 40858, "10,12")).json()).toEqual({ error: "no_group" });
+    // The owner moved: the address and the queue follow; the old address finds nothing.
+    const me = (await move(OWNER, 40860, "5")).json();
+    expect(me.buildings[0].site).toMatchObject({ address: "вул. Хрещатик, 5", group: "7.2" });
+    expect(c.sites.find((s) => s.id === site.id)?.yasno.group).toBe("7.2");
+    expect(c.store.sites.get(site.id)).toMatchObject({
+      address: "вул. Хрещатик, 5",
+      houseId: 40860,
+      yasnoGroup: "7.2",
+    });
+    expect(c.state.get(site.id).schedule).toBeNull();
+    expect(await siteAt("street=997&house=40856")).toBeNull();
+    expect(await siteAt("street=997&house=40860")).toEqual({ id: site.id, name: "Дім" });
+  });
+
+  it("«Обслуговування» from «Мої будинки»: the owner pauses their building, the admin any", async () => {
+    const { core: c, tg, clock } = await start();
+    const { site } = await claim(c, tg, "Дім");
+    const auth = (userId: number) => ({ authorization: `tma ${initData(userId, clock.now())}` });
+    const pause = (userId: number, siteId: string, minutes: number) =>
+      c.app.inject({
+        method: "POST",
+        url: `/api/v1/me/buildings/${siteId}/maintenance`,
+        headers: auth(userId),
+        payload: { minutes },
+      });
+    const resume = (userId: number, siteId: string) =>
+      c.app.inject({
+        method: "DELETE",
+        url: `/api/v1/me/buildings/${siteId}/maintenance`,
+        headers: auth(userId),
+      });
+
+    expect((await pause(OWNER, site.id, 45)).json()).toEqual({ error: "invalid_request" });
+    expect((await pause(OWNER, "4u", 30)).json()).toEqual({ error: "not_yours" });
+    const now = clock.now();
+    const paused = (await pause(OWNER, site.id, 60)).json();
+    expect(paused.buildings[0].maintenance).toEqual({ since: now, until: now + 3_600_000 });
+    expect(c.state.get(site.id).maintenance).toEqual({ since: now, until: now + 3_600_000 });
+    expect((await resume(OWNER, site.id)).json().buildings[0].maintenance).toBeNull();
+
+    // The admin: any building, ЖК 4U too — from the Mini App, and with /pause in the admin chat.
+    expect((await pause(ADMIN, "4u", 30)).statusCode).toBe(200);
+    expect(c.state.get("4u").maintenance).toEqual({ since: now, until: now + 30 * 60_000 });
+    await post(c, message(dm(ADMIN), ADMIN, "/pause 4u off"));
+    expect(c.state.get("4u").maintenance).toBeNull();
+    await post(c, message(dm(ADMIN), ADMIN, "/pause 4u 180"));
+    expect(c.maintenance.active("4u")?.until).toBe(now + 180 * 60_000);
+    await post(c, message(dm(ADMIN), ADMIN, "/pause"));
+    expect(tg.lastTo(ADMIN)?.payload.text).toContain("<code>4u</code> ЖК 4U — до");
+    // Not for anyone else.
+    await post(c, message(dm(OWNER), OWNER, `/pause ${site.id} 30`));
+    expect(c.maintenance.active(site.id)).toBeNull();
   });
 
   it("«Залишити заявку»: from the Mini App the user is known, on the site a contact is needed", async () => {
@@ -783,5 +1012,248 @@ describe("hub owners (integration)", () => {
     // A hub without a building is answered (and may update) but drives nothing.
     expect((await report(c, pending, 0)).json()).toEqual({ ok: true, ack: 0 });
     expect(claimPayload(pending.id, pending.secret)).toBe(pending.payload);
+  });
+});
+
+describe("/start: a person chooses their building (integration)", () => {
+  type Key = { text: string; callback_data?: string; web_app?: { url: string } };
+  const keyboard = (call: Call | undefined) =>
+    (call?.payload.reply_markup as { inline_keyboard: Key[][] } | undefined)?.inline_keyboard;
+  const labels = (call: Call | undefined) => keyboard(call)?.map((row) => row[0]?.text);
+  const sent = (tg: ReturnType<typeof fakeTelegram>, method: string) =>
+    tg.calls.filter((call) => call.method === method);
+  const siteOf = (c: Core, id: string) => {
+    const site = c.sites.find((s) => s.id === id);
+    if (!site) throw new Error(`no building ${id}`);
+    return site;
+  };
+  const withMore = () => start(new ManualClock(T0), fakeTelegram(), "", MORE_SITES);
+
+  it("plain /start in a private chat offers the bot's public buildings and the address search", async () => {
+    const { core: c, tg } = await withMore();
+    const { site } = await claim(c, tg, "Дім"); // an owner's building: only by its link
+
+    for (const text of ["/start", "/start nope"]) {
+      await post(c, message(dm(8), 8, text));
+      expect(tg.lastTo(8)?.payload).toMatchObject({ text: pickText(), parse_mode: "HTML" });
+      expect(keyboard(tg.lastTo(8))).toEqual([
+        [{ text: "ЖК 4U", callback_data: "pick:4u" }],
+        [{ text: "Другий дім", callback_data: "pick:dim-2" }],
+        [{ text: "Знайти за адресою", web_app: { url: "https://svitlo4u.test/my" } }],
+      ]);
+    }
+    // Looking at the list chooses nothing.
+    expect(c.store.telegram.sitesOf(8)).toEqual([]);
+    expect(c.store.telegramUsers.site(8)).toBeNull();
+
+    // The owner's chat: their building is named, the buttons are the same public ones.
+    await post(c, message(dm(OWNER), OWNER, "/start"));
+    expect(tg.lastTo(OWNER)?.payload.text).toBe(pickText(site));
+    expect(labels(tg.lastTo(OWNER))).toEqual(["ЖК 4U", "Другий дім", "Знайти за адресою"]);
+
+    expect(sent(tg, "setMyCommands")[0]?.payload.commands).toContainEqual({
+      command: "start",
+      description: "Обрати будинок",
+    });
+  });
+
+  it("a button follows the building: the chat, the person's own building, a note to the admin", async () => {
+    const { core: c, tg } = await withMore();
+    const second = siteOf(c, "dim-2");
+    await post(c, message(dm(8), 8, "/start"));
+    await post(c, press(8, "pick:dim-2"));
+
+    expect(c.store.telegram.sitesOf(8)).toEqual(["dim-2"]);
+    expect(c.store.telegramUsers.site(8)).toBe("dim-2");
+    // The picker's message becomes the building's welcome, without the buttons.
+    const edits = sent(tg, "editMessageText");
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.payload).toMatchObject({
+      chat_id: 8,
+      message_id: 99,
+      text: `${startText(second)}\n\n${followText(second)}`,
+      parse_mode: "HTML",
+    });
+    expect(edits[0]?.payload.reply_markup).toBeUndefined();
+    const answers = sent(tg, "answerCallbackQuery");
+    expect(answers).toHaveLength(1);
+    expect(answers[0]?.payload.text).toBeUndefined();
+    expect(tg.textsTo(ADMIN).filter((t) => t.includes("🔔 /start dim-2: chat=8"))).toHaveLength(1);
+
+    // Its notices come to the chat; the next /start marks it.
+    c.telegram.announce("dim-2", "manual", "тест другого дому");
+    await flush(c);
+    expect(tg.textsTo(8)).toContain("тест другого дому");
+    await post(c, message(dm(8), 8, "/start"));
+    expect(tg.lastTo(8)?.payload.text).toBe(pickText());
+    expect(labels(tg.lastTo(8))).toEqual(["ЖК 4U", "✓ Другий дім", "Знайти за адресою"]);
+
+    // Another button: the chat follows that building instead.
+    await post(c, press(8, "pick:4u"));
+    expect(c.store.telegram.sitesOf(8)).toEqual(["4u"]);
+    expect(c.store.telegramUsers.site(8)).toBe("4u");
+    await post(c, message(dm(8), 8, "/start"));
+    expect(labels(tg.lastTo(8))).toEqual(["✓ ЖК 4U", "Другий дім", "Знайти за адресою"]);
+
+    // The building a person chose in the Mini App is marked too, though the chat follows nothing.
+    c.store.telegramUsers.setSite(9, "dim-2", T0);
+    await post(c, message(dm(9), 9, "/start"));
+    expect(labels(tg.lastTo(9))).toEqual(["ЖК 4U", "✓ Другий дім", "Знайти за адресою"]);
+
+    // The link t.me/<bot>?start=<building> does the same as before, by a reply.
+    await post(c, message(dm(10), 10, "/start dim-2"));
+    expect(tg.lastTo(10)?.payload.text).toBe(`${startText(second)}\n\n${followText(second)}`);
+    expect(tg.lastTo(10)?.payload.reply_markup).toBeUndefined();
+    expect(c.store.telegram.sitesOf(10)).toEqual(["dim-2"]);
+    expect(c.store.telegramUsers.site(10)).toBe("dim-2");
+    expect(tg.textsTo(ADMIN).some((t) => t.includes("🔔 /start dim-2: chat=10"))).toBe(true);
+  });
+
+  it("a button of a building that is not offered, or pressed in a group, changes nothing", async () => {
+    const { core: c, tg } = await withMore();
+    const { site } = await claim(c, tg, "Дім");
+    await flush(c);
+    const before = {
+      answers: sent(tg, "answerCallbackQuery").length,
+      edits: sent(tg, "editMessageText").length,
+      alerts: tg.textsTo(ADMIN).length,
+    };
+
+    // No such building, an owner's one (only by its link), one of another bot.
+    const gone = ["nope", "", site.id, "other"];
+    for (const id of gone) {
+      await post(c, press(8, `pick:${id}`));
+      expect(sent(tg, "answerCallbackQuery").at(-1)?.payload.text).toBe(PICK_GONE_TEXT);
+    }
+    // In a group the buttons do nothing: a person chooses for their own chat.
+    await post(c, press(8, "pick:4u", { id: -500, type: "supergroup" }));
+    expect(sent(tg, "answerCallbackQuery").at(-1)?.payload.text).toBeUndefined();
+
+    expect(sent(tg, "answerCallbackQuery")).toHaveLength(before.answers + gone.length + 1);
+    expect(sent(tg, "editMessageText")).toHaveLength(before.edits);
+    expect(tg.textsTo(ADMIN)).toHaveLength(before.alerts);
+    expect(tg.textsTo(8)).toEqual([]);
+    expect(tg.textsTo(-500)).toEqual([]);
+    expect(c.store.telegram.sitesOf(8)).toEqual([]);
+    expect(c.store.telegram.sitesOf(-500)).toEqual([]);
+    expect(c.store.telegramUsers.site(8)).toBeNull();
+    expect(c.store.telegram.sitesOf(OWNER)).toEqual([site.id]);
+  });
+
+  it("/firmware: the admin sees every hub's firmware and puts one on the test releases", async () => {
+    const { core: c, tg } = await start();
+    const bench = c.ownership.newHub(); // no building, no owner yet
+    const admin = dm(ADMIN);
+    const answer = async (text: string) => {
+      await post(c, message(admin, ADMIN, text));
+      return tg.lastTo(ADMIN)?.payload.text as string;
+    };
+
+    const list = await answer("/firmware");
+    expect(list).toContain("Прошивки хабів");
+    expect(list).toContain(`<code>${bench.id}</code> без будинку — ще не звітував · стабільні`);
+
+    expect(await answer(`/firmware ${bench.id} test`)).toContain("отримуватиме й тестові версії");
+    expect(c.store.hubs.get(bench.id)?.firmware).toBe("test");
+    // the hubs on a policy of their own come first
+    const lines = (await answer("/firmware")).split("\n").filter((l) => l.startsWith("• "));
+    expect(lines[0]).toContain(`<code>${bench.id}</code>`);
+    expect(lines[0]).toContain("· тестові");
+
+    expect(await answer(`/firmware ${bench.id} 0.2.7`)).toContain(
+      "отримає 0.2.7 і лишиться на ній",
+    );
+    expect(c.store.hubs.get(bench.id)?.firmware).toBe("0.2.7");
+    expect(await answer(`/firmware ${bench.id} off`)).toContain("більше не оновлюватиметься");
+    expect(await answer(`/firmware ${bench.id} stable`)).toContain("лише стабільні версії");
+    expect(c.store.hubs.get(bench.id)?.firmware).toBe("latest");
+
+    // a word it does not know, a hub it does not know: how to use it, nothing changed
+    expect(await answer(`/firmware ${bench.id} sideways`)).toContain("/firmware <code>hub</code>");
+    expect(await answer("/firmware hub-000000 test")).toContain("Такого хаба немає");
+    expect(c.store.hubs.get(bench.id)?.firmware).toBe("latest");
+
+    // not the admin: not a word, nothing changed
+    await post(c, message(dm(8), 8, `/firmware ${bench.id} off`));
+    expect(tg.textsTo(8)).toEqual([]);
+    expect(c.store.hubs.get(bench.id)?.firmware).toBe("latest");
+  });
+
+  it("the admin puts an owner's building into the public list with /public, and takes it out", async () => {
+    const { core: c, tg } = await start();
+    const { site } = await claim(c, tg, "Дім");
+    await flush(c);
+    const admin = dm(ADMIN);
+    const picks = async () => {
+      await post(c, message(dm(8), 8, "/start"));
+      const markup = tg.lastTo(8)?.payload.reply_markup as
+        | { inline_keyboard: { callback_data?: string }[][] }
+        | undefined;
+      const rows = markup?.inline_keyboard ?? [];
+      return rows.flat().flatMap((b) => (b.callback_data ? [b.callback_data] : []));
+    };
+    const listed = async () =>
+      ((await c.app.inject({ url: "/api/v1/sites" })).json().sites as { id: string }[]).map(
+        (s) => s.id,
+      );
+
+    // Born by link only; not the admin — not a word back.
+    expect(await picks()).toEqual(["pick:4u"]);
+    await post(c, message(dm(8), 8, `/public ${site.id} on`));
+    expect(tg.lastTo(8)?.payload.text).not.toContain("публічному");
+    expect(c.sites.find((s) => s.id === site.id)?.access).toBe("link");
+
+    // Without a word the admin sees the owners' buildings and how to open one.
+    await post(c, message(admin, ADMIN, "/public"));
+    expect(tg.lastTo(ADMIN)?.payload.text).toContain(`🔒 <code>${site.id}</code> Дім`);
+
+    await post(c, message(admin, ADMIN, `/public ${site.id} on`));
+    expect(tg.lastTo(ADMIN)?.payload.text).toContain("тепер у публічному списку");
+    expect(c.store.sites.get(site.id)?.access).toBe("public");
+    expect(await picks()).toEqual(["pick:4u", `pick:${site.id}`]);
+    expect(await listed()).toContain(site.id);
+    await post(c, press(8, `pick:${site.id}`));
+    expect(c.store.telegram.sitesOf(8)).toEqual([site.id]);
+
+    await post(c, message(admin, ADMIN, `/public ${site.id} off`));
+    expect(tg.lastTo(ADMIN)?.payload.text).toContain("лише за посиланням");
+    expect(await listed()).not.toContain(site.id);
+
+    // A building of sites.yaml is not this command's to change.
+    await post(c, message(admin, ADMIN, "/public 4u off"));
+    expect(c.sites.find((s) => s.id === "4u")?.access).toBe("public");
+  });
+
+  it("the picker's buttons leave a hub's claim alone: «Без назви» still finishes it", async () => {
+    const { core: c, tg } = await start();
+    const hub = c.ownership.newHub();
+    await post(c, message(dm(OWNER), OWNER, `/start ${hub.payload}`));
+    await post(c, message(dm(OWNER), OWNER, "Хрещатик"));
+    await post(c, press(OWNER, `st:${hub.id}:997`));
+    await post(c, message(dm(OWNER), OWNER, "1"));
+    await post(c, press(OWNER, `hs:${hub.id}:40856`));
+    await post(c, press(OWNER, "pick:nope"));
+    await post(c, press(OWNER, `n:${hub.id}`));
+
+    const site = c.sites.find((s) => s.origin === "owner");
+    expect(site).toMatchObject({ name: "Мій дім", access: "link", hub: { id: hub.id } });
+    expect(tg.lastTo(OWNER)?.payload.text).toContain("Готово! Хаб");
+    expect(c.store.telegram.sitesOf(OWNER)).toEqual([site?.id]);
+  });
+
+  it("plain /start in a group still describes the building the group follows", async () => {
+    const { core: c, tg } = await withMore();
+    const group = { id: -500, type: "supergroup" };
+    await post(c, message(group, 9, "/start"));
+    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "4u")));
+    expect(tg.lastTo(-500)?.payload.reply_markup).toBeUndefined();
+    expect(c.store.telegram.sitesOf(-500)).toEqual([]);
+
+    tg.setAdmins([9]);
+    await post(c, message(group, 9, "/start dim-2"));
+    expect(c.store.telegram.sitesOf(-500)).toEqual(["dim-2"]);
+    await post(c, message(group, 9, "/start"));
+    expect(tg.lastTo(-500)?.payload.text).toBe(startText(siteOf(c, "dim-2")));
+    expect(tg.lastTo(-500)?.payload.reply_markup).toBeUndefined();
   });
 });
