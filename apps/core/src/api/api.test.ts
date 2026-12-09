@@ -411,7 +411,7 @@ describe("API v1", () => {
     seed(c);
     expect((await get(c, "/api/v1/sites/4u/wrapped")).body).toEqual({
       siteId: "4u",
-      votes: { light: {}, month: {}, hour: {}, rescue: {} },
+      votes: { month: {}, hour: {}, rescue: {} },
       ready: false,
       year: null,
     });

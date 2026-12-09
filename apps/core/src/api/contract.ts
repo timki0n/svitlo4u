@@ -10,7 +10,7 @@ import { SCHEDULE_STATUSES } from "@svitlo/domain";
 import { z } from "zod";
 
 /** Contract version: bump the major for breaking changes (new paths under /api/v2). */
-export const API_VERSION = "1.9.0";
+export const API_VERSION = "1.10.0";
 
 const ms = z.number().describe("Unix time, ms");
 const duration = z.number().describe("Duration, ms");
@@ -402,11 +402,10 @@ const tally = z.record(z.string(), z.number().int()).describe("Answer → how ma
 export const Wrapped = z.object({
   siteId: z.string(),
   votes: z
-    .object({ light: tally, month: tally, hour: tally, rescue: tally })
+    .object({ month: tally, hour: tally, rescue: tally })
     .describe(
-      "Answers to the story's questions (anonymous, one per reader): light — the share of the year " +
-        "with light: the guess below the truth (lower2, lower), right, above it (higher, higher2); month — the brightest month: its key; " +
-        "hour — when the light came back most often: night | morning | day | evening; rescue — " +
+      "Answers to the story's questions (anonymous, one per reader): month — the brightest month: " +
+        "its key; hour — when the light came back most often: night | morning | day | evening; rescue — " +
         "what helped through the outages: powerbank | station | candles | cafe. Voted with POST " +
         "/api/v1/sites/{siteId}/wrapped/votes {question, choice, voter}",
     ),

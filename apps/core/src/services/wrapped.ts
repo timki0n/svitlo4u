@@ -17,12 +17,11 @@ import type { Store } from "@svitlo/storage";
 import type { SiteConfig } from "../sites-config.ts";
 
 /** The story's questions. */
-export const WRAPPED_QUESTIONS = ["light", "month", "hour", "rescue"] as const;
+export const WRAPPED_QUESTIONS = ["month", "hour", "rescue"] as const;
 export type WrappedQuestion = (typeof WRAPPED_QUESTIONS)[number];
 
-/** The answers each question takes: how the guess stood to the truth, a month, a time of day. */
+/** The answers each question takes: a month, a time of day, what helped. */
 const CHOICES: Record<WrappedQuestion, RegExp> = {
-  light: /^(lower2?|right|higher2?)$/,
   month: /^\d{4}-(0[1-9]|1[0-2])$/,
   hour: /^(night|morning|day|evening)$/,
   rescue: /^(powerbank|station|candles|cafe)$/,
@@ -65,7 +64,6 @@ export class WrappedService {
   votes(siteId: string): WrappedVotes {
     const tally = this.deps.store.wrappedVotes.tally(siteId);
     return {
-      light: tally.light ?? {},
       month: tally.month ?? {},
       hour: tally.hour ?? {},
       rescue: tally.rescue ?? {},

@@ -5,7 +5,6 @@ import {
   cardLines,
   dayMonth,
   hourQuiz,
-  lightQuiz,
   monthQuiz,
   period,
   plural,
@@ -113,7 +112,6 @@ describe("the story of a year", () => {
     expect(slides.map((s) => s.id)).toEqual([
       "intro",
       "context",
-      "quiz-light",
       "share",
       "days",
       "quiz-month",
@@ -133,7 +131,7 @@ describe("the story of a year", () => {
     expect(slides.at(-1)?.ms).toBe(0);
     // A question waits for its answer, then stays a while to show how everyone answered.
     const questions = slides.filter((s) => s.visual.kind === "quiz");
-    expect(questions.map((s) => s.ms)).toEqual([7000, 7000, 7000, 7000]);
+    expect(questions.map((s) => s.ms)).toEqual([7000, 7000, 7000]);
     expect(ANSWERED_MS).toBe(7000);
     // Time to read every other slide: never under 9 s, the wordier and the charts longer.
     expect(slides.slice(0, -1).every((s) => s.visual.kind === "quiz" || s.ms >= 9000)).toBe(true);
@@ -247,17 +245,7 @@ describe("the story of a year", () => {
     );
   });
 
-  it("guesses: the truth among two near it, not always in the middle; a month; a time of day", () => {
-    const light = (onShare: number) => {
-      const quiz = lightQuiz(year({ onShare }));
-      return quiz.options.map((o) => `${o.label}${o.right ? "✓" : ""}:${o.key}`).join(" ");
-    };
-    expect(light(0.863)).toBe("86%✓:right 91%:higher 97%:higher2");
-    expect(light(0.996)).toBe("83%:lower2 91%:lower 99%✓:right");
-    expect(light(1)).toBe("84%:lower2 92%:lower 100%✓:right");
-    expect(light(0.03)).toBe("3%✓:right 8%:higher 14%:higher2");
-    expect(lightQuiz(year()).wrong).toBe("Майже! Насправді — 86% часу зі світлом.");
-
+  it("guesses: a month, a time of day", () => {
     const month = monthQuiz(year());
     expect(month?.options.map((o) => [o.label, o.right])).toEqual([
       ["Грудень", false],

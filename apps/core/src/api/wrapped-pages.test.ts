@@ -171,19 +171,20 @@ describe("«Світловий рік» pages", () => {
     response = await vote({ question: "rescue", choice: "cafe", voter: ann });
     expect(response.json().votes).toEqual({ powerbank: 1 });
     await vote({ question: "rescue", choice: "cafe", voter: bob });
-    await vote({ question: "light", choice: "higher2", voter: bob });
+    await vote({ question: "hour", choice: "evening", voter: bob });
     await vote({ question: "month", choice: "2026-09", voter: bob });
     const wrapped = (await c.app.inject({ method: "GET", url: "/api/v1/sites/4u/wrapped" })).json();
     expect(wrapped.votes).toEqual({
-      light: { higher2: 1 },
       month: { "2026-09": 1 },
-      hour: {},
+      hour: { evening: 1 },
       rescue: { powerbank: 1, cafe: 1 },
     });
-    // What the questions do not take; a building without a story asks nothing.
+    // What the questions do not take (the share of light is not asked any more); a building
+    // without a story asks nothing.
     for (const bad of [
       { question: "rescue", choice: "generator", voter: ann },
-      { question: "light", choice: "lowest", voter: ann },
+      { question: "light", choice: "right", voter: ann },
+      { question: "hour", choice: "noon", voter: ann },
       { question: "month", choice: "2026-13", voter: ann },
       { question: "colour", choice: "red", voter: ann },
       { question: "hour", choice: "day", voter: "x" },

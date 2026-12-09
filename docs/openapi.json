@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "svitlo4u API",
-    "version": "1.9.0",
+    "version": "1.10.0",
     "description": "Power state, outage schedules and analytics. Instants are Unix ms, dates are local YYYY-MM-DD in the site's time zone, durations are ms. Responses are not cached."
   },
   "servers": [
@@ -3558,18 +3558,6 @@
                     "votes": {
                       "type": "object",
                       "properties": {
-                        "light": {
-                          "type": "object",
-                          "propertyNames": {
-                            "type": "string"
-                          },
-                          "additionalProperties": {
-                            "type": "integer",
-                            "minimum": -9007199254740991,
-                            "maximum": 9007199254740991
-                          },
-                          "description": "Answer → how many chose it"
-                        },
                         "month": {
                           "type": "object",
                           "propertyNames": {
@@ -3608,13 +3596,12 @@
                         }
                       },
                       "required": [
-                        "light",
                         "month",
                         "hour",
                         "rescue"
                       ],
                       "additionalProperties": false,
-                      "description": "Answers to the story's questions (anonymous, one per reader): light — the share of the year with light: the guess below the truth (lower2, lower), right, above it (higher, higher2); month — the brightest month: its key; hour — when the light came back most often: night | morning | day | evening; rescue — what helped through the outages: powerbank | station | candles | cafe. Voted with POST /api/v1/sites/{siteId}/wrapped/votes {question, choice, voter}"
+                      "description": "Answers to the story's questions (anonymous, one per reader): month — the brightest month: its key; hour — when the light came back most often: night | morning | day | evening; rescue — what helped through the outages: powerbank | station | candles | cafe. Voted with POST /api/v1/sites/{siteId}/wrapped/votes {question, choice, voter}"
                     },
                     "ready": {
                       "type": "boolean",

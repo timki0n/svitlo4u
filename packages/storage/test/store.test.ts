@@ -70,10 +70,10 @@ describe("«Світловий рік»", () => {
     expect(store.wrappedVotes.cast(SITE, "rescue", "voter-1", "powerbank", min(0))).toBe(true);
     expect(store.wrappedVotes.cast(SITE, "rescue", "voter-1", "cafe", min(1))).toBe(false);
     store.wrappedVotes.cast(SITE, "rescue", "voter-2", "powerbank", min(2));
-    store.wrappedVotes.cast(SITE, "light", "voter-2", "right", min(3));
+    store.wrappedVotes.cast(SITE, "hour", "voter-2", "evening", min(3));
     expect(store.wrappedVotes.tally(SITE)).toEqual({
       rescue: { powerbank: 2 },
-      light: { right: 1 },
+      hour: { evening: 1 },
     });
   });
 });

@@ -211,44 +211,6 @@ function returnLine(hour: number): string {
   return "Якраз до вечірнього серіалу.";
 }
 
-/**
- * Guess the share of light: the truth and two guesses near it. The truth is not always in the
- * middle; the answers are counted by how the guess stood to it (lower, right, higher).
- */
-export function lightQuiz(year: LightYear): Quiz {
-  const truth = percent(year.onShare);
-  const schemes: [number, string][][] = [
-    [
-      [truth - 16, "lower2"],
-      [truth - 8, "lower"],
-      [truth, "right"],
-    ],
-    [
-      [truth - 12, "lower"],
-      [truth, "right"],
-      [truth + 6, "higher"],
-    ],
-    [
-      [truth, "right"],
-      [truth + 5, "higher"],
-      [truth + 11, "higher2"],
-    ],
-  ];
-  const fits = (scheme: [number, string][]) =>
-    scheme.every(([value, key]) => key === "right" || (value >= 1 && value <= 99));
-  const scheme =
-    [truth % 3, 1, 0, 2].map((i) => schemes[i] as [number, string][]).find(fits) ??
-    (schemes[0] as [number, string][]);
-  return {
-    kind: "quiz",
-    question: "light",
-    poll: false,
-    options: scheme.map(([value, key]) => ({ key, label: `${value}%`, right: key === "right" })),
-    right: `Влучно! Світло було ${truth}% часу.`,
-    wrong: `Майже! Насправді — ${truth}% часу зі світлом.`,
-  };
-}
-
 /** A month counts among the year's months with at least this many days in it (as in the core). */
 const WHOLE_MONTH_DAYS = 20;
 
@@ -352,13 +314,13 @@ export function story({ name, tz, year }: StoryInput): Slide[] {
     mood: "night",
   });
 
-  guess("quiz-light", "Скільки часу цього року будинок був зі світлом?", lightQuiz(year));
-
+  // The share of light is not a question: «Зараз» and the link preview already tell it.
   const onHours = Math.floor(year.onMs / HOUR);
   const onDays = Math.floor(year.onMs / DAY);
   slides.push({
     id: "share",
-    kicker: "Головне",
+    // not «Головне»: «Спершу головне» stands right before it
+    kicker: "За рік",
     big: { value: percent(year.onShare), unit: "%" },
     title: "часу будинок був зі світлом",
     text: `Це ${num(onHours)} ${plural(onHours, "година", "години", "годин")} світла — ${num(onDays)} ${plural(onDays, "повний день", "повні дні", "повних днів")}.`,

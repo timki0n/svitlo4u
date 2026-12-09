@@ -162,11 +162,11 @@ is served with link-preview tags (Open Graph: the year's numbers and its picture
 link shows the year in any messenger. The same `renderer` draws its share pictures once a day:
 `/<building>/wrapped/story.png` (1080×1920, for stories) and `/<building>/wrapped/og.png`
 (1200×630, the link preview). Without `RENDERER_CDP_URL` the story still works; it is shared as a
-link without a picture. Some slides ask first — the reader guesses a number of the year, or votes
-with the neighbours on what helped them through — and then show how everyone answered (shares only
-from 5 answers). Answers are anonymous: a random id the browser keeps, one answer per question,
-at most 24 an hour from one address (`POST /api/v1/sites/<building>/wrapped/votes`, table
-`wrapped_votes`).
+link without a picture. Some slides ask first — the reader guesses the brightest month or the time
+of day the light came back, or votes with the neighbours on what helped them through — and then
+show how everyone answered (shares only from 5 answers). Answers are anonymous: a random id the
+browser keeps, one answer per question, at most 24 an hour from one address
+(`POST /api/v1/sites/<building>/wrapped/votes`, table `wrapped_votes`).
 
 Undelivered messages are retried for 30 minutes (5 s → 3 min backoff) and survive restarts;
 the admin chat hears about chats that reject messages, Yasno failures, zigbee2mqtt going offline
