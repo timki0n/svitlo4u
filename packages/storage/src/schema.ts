@@ -2,6 +2,7 @@
  * SQLite schema. All instants are epoch milliseconds (INTEGER), calendar dates are 'YYYY-MM-DD'.
  * Every table carries site_id so several locations live in one database.
  */
+import { sql } from "drizzle-orm";
 import {
   index,
   integer,
@@ -431,17 +432,22 @@ export const notificationOutbox = sqliteTable(
     payloadJson: text("payload_json").notNull(),
     /** Same key → enqueued once. */
     dedupeKey: text("dedupe_key"),
-    /** pending | sent | failed */
+    /** pending | sent | failed | retracted (deleted from the chat, or dropped before it was sent) */
     status: text("status").notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: integer("next_attempt_at").notNull(),
     lastError: text("last_error"),
     createdAt: integer("created_at").notNull(),
     sentAt: integer("sent_at"),
+    /** The id the channel gave the message (Telegram's message_id): deleting it takes it. */
+    messageId: integer("message_id"),
+    /** When the message goes (a false alarm's notices): deleted once sent, never sent if waiting. */
+    retractAt: integer("retract_at"),
   },
   (t) => [
     uniqueIndex("notification_outbox_dedupe").on(t.dedupeKey),
     index("notification_outbox_due").on(t.status, t.nextAttemptAt),
+    index("notification_outbox_retract").on(t.retractAt).where(sql`${t.retractAt} is not null`),
   ],
 );
 

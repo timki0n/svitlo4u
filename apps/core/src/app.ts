@@ -30,7 +30,7 @@ import { RateLimiter, registerApiGuards } from "./api/rate-limit.ts";
 import { registerApi } from "./api/routes.ts";
 import { registerWrappedPages } from "./api/wrapped-pages.ts";
 import { Notifier } from "./channels/notifier.ts";
-import { type ChannelSender, Outbox } from "./channels/outbox.ts";
+import { type ChannelRemover, type ChannelSender, Outbox } from "./channels/outbox.ts";
 import { SseHub } from "./channels/sse.ts";
 import { TELEGRAM, TelegramChannel } from "./channels/telegram.ts";
 import type { CoreConfig } from "./config.ts";
@@ -190,6 +190,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
 
   // Channels subscribe before any service starts, so no event is missed.
   const senders = new Map<string, ChannelSender>();
+  const removers = new Map<string, ChannelRemover>();
   const pollers: YasnoPoller[] = [];
   let backup: BackupService | null = null;
   const sse = new SseHub({ bus, state, clock });
@@ -210,6 +211,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     store,
     clock,
     senders,
+    removers,
     log,
     // After a start the bot sends once it has set up with Telegram (no repeats into a half-up net).
     ready: (siteId, channel) => channel !== TELEGRAM || (telegramChannel?.canSend(siteId) ?? true),
@@ -258,6 +260,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
   });
   telegramChannel = telegram;
   senders.set(TELEGRAM, telegram.send);
+  removers.set(TELEGRAM, telegram.remove);
   const notifierInstance = new Notifier({
     bus,
     telegram,

@@ -41,7 +41,12 @@ const BOT_INFO = {
   supports_inline_queries: false,
 } as UserFromGetMe;
 
-type Call = { method: string; payload: Record<string, unknown> };
+type Call = {
+  method: string;
+  payload: Record<string, unknown>;
+  /** The id the fake gave the sent message. */
+  messageId?: number;
+};
 type Reply =
   | { ok: true; result: unknown }
   | { ok: false; error_code: number; description: string; parameters?: object };
@@ -52,16 +57,18 @@ function fakeTelegram() {
   let respond: (call: Call) => Reply | "network" | undefined | Promise<Reply> = () => undefined;
   let messageId = 1;
   const transformer = (async (_prev, method, payload) => {
-    const call = { method, payload: payload as Record<string, unknown> };
+    const call: Call = { method, payload: payload as Record<string, unknown> };
     calls.push(call);
     const custom = await respond(call);
     if (custom === "network") throw new Error("connect ECONNREFUSED");
     if (custom) return custom;
-    if (method === "sendMessage")
+    if (method === "sendMessage") {
+      call.messageId = messageId++;
       return {
         ok: true,
-        result: { message_id: messageId++, date: 0, chat: { id: call.payload.chat_id } },
+        result: { message_id: call.messageId, date: 0, chat: { id: call.payload.chat_id } },
       };
+    }
     if (method === "getChatMember")
       return { ok: true, result: { status: "member", user: { id: 1 } } };
     return { ok: true, result: true };
@@ -322,6 +329,101 @@ describe("Telegram channel", () => {
     const texts = tg.sentTo(-1001).map((m) => String(m.payload.text));
     expect(texts[0]).toMatch(/\(орієнтовно\)\nЗникло орієнтовно о 11:40\./);
     expect(texts[1]).toMatch(/Хибна тривога/);
+  });
+
+  /** ЖК 4U's ESP fell silent and the plug answered too late; then its uptime shows no outage. */
+  const falseOutage = (c: Core) => {
+    c.bus.emit("power.changed", powerEvent("off"));
+    c.bus.emit("power.changed", powerEvent("on", { at: T0 + 3_000, detectedAt: T0 + 3_000 }));
+    c.bus.emit("power.false-alarm", {
+      siteId: "4u",
+      outageStartedAt: T0 - 9_000,
+      detectedAt: T0 + 6_000,
+    });
+  };
+  const deletions = (tg: ReturnType<typeof fakeTelegram>) =>
+    tg.calls
+      .filter((x) => x.method === "deleteMessage")
+      .map((x) => [x.payload.chat_id, x.payload.message_id]);
+
+  it("10 s after a false alarm's correction the whole false story leaves every chat", async () => {
+    const { core: c, tg, clock } = await start(LIVE_CHATS);
+    c.store.telegram.subscribe("4u", 7);
+    // A real outage an hour before stays in the chats.
+    c.bus.emit("power.changed", powerEvent("off", { at: T0 - 3_600_000 }));
+    c.bus.emit("power.changed", powerEvent("on", { at: T0 - 1_800_000 }));
+    await flush(c);
+    const before = tg.sent().length;
+    expect(before).toBe(6);
+
+    falseOutage(c);
+    c.bus.emit("schedule.notification", {
+      siteId: "4u",
+      notification: { kind: "today_updated", telegramText: "📅 Графік змінено" },
+    } as CoreEvents["schedule.notification"]);
+    await flush(c);
+    const told = tg.sent().slice(before);
+    const falseStory = told.filter((m) => m.payload.text !== "📅 Графік змінено");
+    expect(told).toHaveLength(12);
+    expect(falseStory).toHaveLength(9);
+    expect(tg.sentTo(7).map((m) => String(m.payload.text).split("\n")[0])).toEqual([
+      expect.stringContaining("ЗНИКЛО"),
+      expect.stringContaining("ВІДНОВЛЕНО"),
+      expect.stringContaining("ЗНИКЛО"),
+      expect.stringContaining("ВІДНОВЛЕНО"),
+      expect.stringContaining("Хибна тривога"),
+      expect.stringContaining("Графік"),
+    ]);
+
+    clock.advanceBy(9_999);
+    await flush(c);
+    expect(deletions(tg)).toEqual([]);
+    clock.advanceBy(1);
+    await flush(c);
+    const gone = deletions(tg);
+    expect(gone).toHaveLength(9);
+    expect(new Set(gone.map(String))).toEqual(
+      new Set(falseStory.map((m) => String([m.payload.chat_id, m.messageId]))),
+    );
+    // In one chat the news goes before its correction.
+    const of7 = falseStory.filter((m) => m.payload.chat_id === 7).map((m) => m.messageId);
+    expect(gone.filter(([chat]) => chat === 7).map(([, id]) => id)).toEqual(of7);
+  });
+
+  it("a person deleted the notice first: done; Telegram refuses: it stays with its correction", async () => {
+    const { core: c, tg, clock } = await start(LIVE_CHATS);
+    c.store.telegram.subscribe("4u", 7);
+    tg.respondWith((call) => {
+      if (call.method !== "deleteMessage") return undefined;
+      const description =
+        call.payload.chat_id === 7
+          ? "Bad Request: message to delete not found"
+          : call.payload.chat_id === -1001
+            ? "Bad Request: message can't be deleted"
+            : null;
+      return description ? { ok: false, error_code: 400, description } : undefined;
+    });
+    falseOutage(c);
+    await flush(c);
+    clock.advanceBy(10_000);
+    await flush(c);
+    const tried = (chatId: number) => deletions(tg).filter(([chat]) => chat === chatId).length;
+    expect(tried(7)).toBe(3);
+    expect(tried(-1002)).toBe(3);
+    expect(tried(-1001)).toBe(1);
+    expect(c.store.outbox.retracting()).toEqual([]);
+  });
+
+  it("a false alarm about an outage nobody was told of goes unsaid", async () => {
+    const { core: c, tg } = await start(LIVE_CHATS);
+    c.bus.emit("power.changed", powerEvent("off", { previous: "unknown", previousSince: null }));
+    c.bus.emit("power.false-alarm", {
+      siteId: "4u",
+      outageStartedAt: T0 - 9_000,
+      detectedAt: T0,
+    });
+    await flush(c);
+    expect(tg.sentTo(-1001)).toEqual([]);
   });
 
   it("announces low and high voltage and when it stabilized", async () => {

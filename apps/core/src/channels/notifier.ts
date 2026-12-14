@@ -39,6 +39,8 @@ export const YASNO_ALERT_AFTER = 3;
 export const NETWORK_GAP_ALERT_MS = 2 * 60_000;
 /** The startup alert waits this long: the detector settles the power state first. */
 export const STARTUP_ALERT_DELAY_MS = 30_000;
+/** A false alarm's correction is read this long; then the whole false story leaves the chats. */
+export const FALSE_ALARM_KEEP_MS = 10_000;
 const DAY = 86_400_000;
 
 export type NotifierDeps = {
@@ -59,6 +61,10 @@ export type NotifierDeps = {
 };
 
 export const BACKUP_ALERT_AFTER = 3;
+
+/** The dedupe key of a power notice, the target aside. */
+const powerKey = (siteId: string, state: "on" | "off", at: number) =>
+  `power:${siteId}:${state}:${at}`;
 
 export class Notifier {
   private readonly deps: NotifierDeps;
@@ -82,13 +88,7 @@ export class Notifier {
     const { bus } = deps;
     this.unsubscribe.push(
       bus.on("power.changed", (e) => this.onPowerChanged(e)),
-      bus.on("power.false-alarm", (e) => {
-        deps.telegram.announce(e.siteId, "false-alarm", FALSE_ALARM_TEXT, {
-          eventAt: e.detectedAt,
-          detectedAt: e.detectedAt,
-          dedupeKey: `false-alarm:${e.siteId}:${e.outageStartedAt}`,
-        });
-      }),
+      bus.on("power.false-alarm", (e) => this.onFalseAlarm(e)),
       bus.on("schedule.notification", (e) => {
         const schedule = deps.state.get(e.siteId).schedule;
         const fetchedAt = schedule?.fetchedAt ?? deps.clock.now();
@@ -416,8 +416,26 @@ export class Notifier {
     telegram.announce(e.siteId, "power", text, {
       eventAt: e.at,
       detectedAt: e.detectedAt,
-      dedupeKey: `power:${e.siteId}:${e.state}:${e.at}`,
+      dedupeKey: powerKey(e.siteId, e.state, e.at),
     });
+  }
+
+  /**
+   * The light never went off. The chats get the correction, and 10 s later the whole story leaves
+   * them: the outage, the light's return if it was told before the verdict, the correction itself;
+   * what is still waiting to be sent (no internet) never goes. When nobody heard of the outage,
+   * there is nothing to correct.
+   */
+  private onFalseAlarm(e: CoreEvents["power.false-alarm"]): void {
+    const { telegram, store } = this.deps;
+    const outage = powerKey(e.siteId, "off", e.outageStartedAt);
+    if (store.outbox.firstAbout(outage) === null) return;
+    telegram.announce(e.siteId, "false-alarm", FALSE_ALARM_TEXT, {
+      eventAt: e.detectedAt,
+      detectedAt: e.detectedAt,
+      dedupeKey: `false-alarm:${e.siteId}:${e.outageStartedAt}`,
+    });
+    telegram.retract(e.siteId, outage, ["power", "false-alarm"], FALSE_ALARM_KEEP_MS);
   }
 
   private health(siteId: string): string {

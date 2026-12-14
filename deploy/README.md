@@ -145,6 +145,12 @@ bot sees nothing to delete. A chat that follows a building but that the core nev
 Telegram (followed before it kept track of the bot's chats) is looked up at the start: its name and
 the bot's rights there.
 
+A false alarm (the ESP fell silent and the plug answered too late, yet its uptime shows the light
+never went) is corrected at once, and 10 s later the whole story — the outage, the light's return
+if it was told, the correction — is deleted from every chat; what had not been delivered by then is
+never sent. A message Telegram will not delete (over 48 h old where the bot is no admin) stays with
+its correction.
+
 Schedule notices carry a picture of that day's schedule card. The `renderer` service (headless
 Chromium) opens the core's own `#/render/<site>/<today|tomorrow>` page and the core sends the
 screenshot with the text as its caption (a text over 1024 characters follows the picture). If the

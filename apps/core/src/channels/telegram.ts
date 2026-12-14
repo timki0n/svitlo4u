@@ -75,7 +75,7 @@ import {
   statusText,
   subscribeText,
 } from "./messages.ts";
-import type { DeliveryResult, EnqueueItem, Outbox } from "./outbox.ts";
+import type { DeliveryResult, EnqueueItem, Outbox, RetractResult } from "./outbox.ts";
 
 export const TELEGRAM = "telegram";
 
@@ -552,7 +552,7 @@ export class TelegramChannel {
       if (!text) return { status: "failed", error: "no picture to send", quiet: true };
     }
     try {
-      await bot.api.sendMessage(target.chatId, text, {
+      const message = await bot.api.sendMessage(target.chatId, text, {
         ...SEND_OPTIONS,
         ...(target.threadId !== null ? { message_thread_id: target.threadId } : {}),
         ...(payload.silent ? { disable_notification: true } : {}),
@@ -566,11 +566,50 @@ export class TelegramChannel {
             }
           : {}),
       });
-      return { status: "sent" };
+      return { status: "sent", messageId: message.message_id };
     } catch (error) {
       return this.classify(item, target, error);
     }
   };
+
+  /**
+   * Outbox remover: the message leaves the chat for everyone in it. A bot may delete its own
+   * messages for 48 hours; where it is an admin with that right, any message at any time.
+   */
+  readonly remove = async (item: OutboxItem): Promise<RetractResult> => {
+    const siteBot = this.bots.get(item.siteId);
+    if (!siteBot || item.messageId === null) {
+      return { status: "failed", error: `no Telegram bot or message id for site ${item.siteId}` };
+    }
+    await siteBot.conn.pace(this.deps.paceMs ?? 40);
+    try {
+      await siteBot.conn.bot.api.deleteMessage(parseChatTarget(item.target).chatId, item.messageId);
+      return { status: "gone" };
+    } catch (error) {
+      if (!(error instanceof GrammyError)) {
+        const text = error instanceof Error ? error.message : String(error);
+        return { status: "retry", error: `network: ${text}` };
+      }
+      const description = `${error.error_code} ${error.description}`;
+      if (error.error_code === 429) {
+        const after = (error.parameters.retry_after ?? 5) * 1000;
+        return { status: "retry", error: description, retryAt: this.deps.clock.now() + after };
+      }
+      if (error.error_code >= 500) return { status: "retry", error: description };
+      // The person (or an admin of the chat) deleted it first.
+      if (/message to delete not found/i.test(error.description)) return { status: "gone" };
+      return { status: "failed", error: description };
+    }
+  };
+
+  /**
+   * Take back what the site's chats were told from `sinceKey` (a dedupe key) on, of these kinds:
+   * after `keepMs` the messages are deleted, and ones still waiting to be sent never go.
+   */
+  retract(siteId: string, sinceKey: string, kinds: readonly string[], keepMs: number): number {
+    const at = this.deps.clock.now() + keepMs;
+    return this.deps.outbox.retract({ siteId, channel: TELEGRAM, kinds, sinceKey, at });
+  }
 
   /**
    * The picture with the text as its caption, or "text": there is no picture to send (the file is
@@ -606,7 +645,7 @@ export class TelegramChannel {
       const fileId = message.photo?.at(-1)?.file_id ?? null;
       if (!known && fileId) this.rememberPhoto(file, fileId);
       upload?.resolve(fileId);
-      return { status: "sent" };
+      return { status: "sent", messageId: message.message_id };
     } catch (error) {
       upload?.resolve(null);
       if (!photoRefused(error)) return this.classify(item, target, error);

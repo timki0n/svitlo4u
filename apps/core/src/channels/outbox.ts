@@ -7,16 +7,24 @@
  * - permanent errors (4xx except 429) are not retried — the channel decides whether to alert;
  * - a channel that is not ready (the bot has not set up with Telegram since the start) holds its
  *   items without attempts: a reply that fails may still have been delivered, so sending into a
- *   half-up network and retrying makes duplicates. resume() sends them once it is ready.
+ *   half-up network and retrying makes duplicates. resume() sends them once it is ready;
+ * - messages can be taken back (retract(): the notices of a false alarm): at the given time the
+ *   channel deletes the sent ones, and the ones still waiting are dropped. A restart in between
+ *   does not matter: the time is in the row.
  */
 import type { OutboxItem, Store } from "@svitlo/storage";
 import type { Clock, Timer } from "../runtime/clock.ts";
 
 export const RETRY_DELAYS_MS = [5, 10, 15, 30, 60, 120, 180].map((s) => s * 1000);
 export const MAX_AGE_MS = 30 * 60_000;
+/** Deleting a message that failed (network, 5xx): again after this… */
+export const RETRACT_RETRY_MS = 30_000;
+/** …until the message is this old (Telegram lets a bot delete its messages for 48 h). */
+export const RETRACT_MAX_AGE_MS = 24 * 3_600_000;
 
 export type DeliveryResult =
-  | { status: "sent" }
+  /** messageId: what deleting the message later takes. */
+  | { status: "sent"; messageId?: number }
   /** Temporary problem (network, 5xx, 429). retryAt overrides the backoff (429 retry_after). */
   | { status: "retry"; error: string; retryAt?: number }
   /** Will never succeed as is. quiet: expected (e.g. a subscriber blocked the bot), no alert. */
@@ -26,11 +34,24 @@ export type DeliveryResult =
 
 export type ChannelSender = (item: OutboxItem) => Promise<DeliveryResult>;
 
+export type RetractResult =
+  /** Deleted, or it was not there any more. */
+  | { status: "gone" }
+  /** Temporary problem (network, 5xx, 429). */
+  | { status: "retry"; error: string; retryAt?: number }
+  /** It stays: too old, no right to delete, the chat is gone. */
+  | { status: "failed"; error: string };
+
+/** Deletes a sent message (its messageId is set). */
+export type ChannelRemover = (item: OutboxItem) => Promise<RetractResult>;
+
 export type OutboxDeps = {
   store: Store;
   clock: Clock;
   /** channel name → sender */
   senders: Map<string, ChannelSender>;
+  /** channel name → how it deletes a sent message */
+  removers?: Map<string, ChannelRemover>;
   /** Called once per item that will not be delivered (permanent error or expired). */
   onUndelivered?: (item: OutboxItem, error: string) => void;
   onSent?: (item: OutboxItem, sentAt: number) => void;
@@ -48,9 +69,13 @@ export type EnqueueItem = {
   dedupeKey?: string;
 };
 
+const keyOf = (item: OutboxItem) => `${item.siteId}\u0000${item.channel}\u0000${item.target}`;
+
 export class Outbox {
   private readonly deps: OutboxDeps;
   private readonly inFlight = new Set<string>();
+  /** Chats a message is being deleted from now. */
+  private readonly removing = new Set<string>();
   private timer: Timer | null = null;
   private timerAt: number | null = null;
   private kickQueued = false;
@@ -79,6 +104,26 @@ export class Outbox {
     return added;
   }
 
+  /**
+   * Take back everything of these kinds a site's chats were told from the first message about
+   * something on (its dedupe key): at `at` the sent ones are deleted and the waiting ones dropped.
+   * Returns how many, 0 when nothing was said about it.
+   */
+  retract(what: {
+    siteId: string;
+    channel: string;
+    kinds: readonly string[];
+    sinceKey: string;
+    at: number;
+  }): number {
+    const { store } = this.deps;
+    const fromId = store.outbox.firstAbout(what.sinceKey);
+    if (fromId === null) return 0;
+    const n = store.outbox.retract({ ...what, fromId });
+    this.kick();
+    return n;
+  }
+
   /** Deliver whatever is due (also what was left pending before a restart). */
   start(): void {
     this.stopped = false;
@@ -98,10 +143,14 @@ export class Outbox {
     this.kick();
   }
 
-  /** Resolves when nothing is being sent and nothing is due (tests, shutdown). */
+  /** Resolves when nothing is being sent or deleted and nothing is due (tests, shutdown). */
   idle(): Promise<void> {
-    if (this.inFlight.size === 0 && !this.kickQueued) return Promise.resolve();
+    if (this.quiet()) return Promise.resolve();
     return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  private quiet(): boolean {
+    return this.inFlight.size === 0 && this.removing.size === 0 && !this.kickQueued;
   }
 
   get sending(): number {
@@ -125,6 +174,7 @@ export class Outbox {
     if (this.stopped) return;
     const { store, clock } = this.deps;
     const now = clock.now();
+    let nextAt: number | null = this.takeBack(now);
     const heads = new Map<string, OutboxItem>();
     for (const item of store.outbox.pending()) {
       if (now - item.createdAt >= MAX_AGE_MS) {
@@ -132,11 +182,10 @@ export class Outbox {
         this.deps.onUndelivered?.(item, `не доставлено за 30 хв: ${item.lastError ?? "?"}`);
         continue;
       }
-      const key = `${item.siteId}\u0000${item.channel}\u0000${item.target}`;
+      const key = keyOf(item);
       if (!heads.has(key)) heads.set(key, item);
     }
 
-    let nextAt: number | null = null;
     for (const [key, item] of heads) {
       if (this.inFlight.has(key)) continue;
       if (this.deps.ready && !this.deps.ready(item.siteId, item.channel)) continue;
@@ -154,8 +203,74 @@ export class Outbox {
     this.settle();
   }
 
+  /**
+   * Items whose time to go has come: waiting ones are dropped, sent ones deleted. One chat's go in
+   * order, each after the one before is gone: if the news cannot be deleted, its correction stays.
+   * Returns when the next one is due.
+   */
+  private takeBack(now: number): number | null {
+    const { store } = this.deps;
+    let nextAt: number | null = null;
+    /** Chats (keys) whose earlier item is still there. */
+    const blocked = new Set<string>();
+    for (const item of store.outbox.retracting()) {
+      const key = keyOf(item);
+      const at = item.retractAt as number;
+      if (at > now) {
+        blocked.add(key);
+        nextAt = nextAt === null ? at : Math.min(nextAt, at);
+        continue;
+      }
+      if (item.status === "pending") {
+        // On its way right now, maybe: once that is over, it is sent and deleted, or dropped.
+        if (this.inFlight.has(key)) blocked.add(key);
+        else store.outbox.markRetracted(item.id);
+        continue;
+      }
+      if (blocked.has(key)) continue;
+      blocked.add(key);
+      if (this.removing.has(key)) continue;
+      if (this.deps.ready && !this.deps.ready(item.siteId, item.channel)) continue;
+      this.removing.add(key);
+      void this.remove(item).finally(() => {
+        this.removing.delete(key);
+        this.kick();
+      });
+    }
+    return nextAt;
+  }
+
+  private async remove(item: OutboxItem): Promise<void> {
+    const { store, clock, log } = this.deps;
+    const remover = this.deps.removers?.get(item.channel);
+    let result: RetractResult;
+    if (!remover || item.messageId === null) {
+      result = { status: "failed", error: "its message id is unknown" };
+    } else {
+      try {
+        result = await remover(item);
+      } catch (error) {
+        result = { status: "retry", error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+    if (result.status === "gone") {
+      store.outbox.markRetracted(item.id);
+      return;
+    }
+    const about = { id: item.id, target: item.target, error: result.error };
+    const now = clock.now();
+    if (result.status === "retry" && now - item.createdAt < RETRACT_MAX_AGE_MS) {
+      const at = Math.max(now + 1_000, result.retryAt ?? now + RETRACT_RETRY_MS);
+      store.outbox.retractLater(item.id, result.error, at);
+      log?.warn(about, "message not deleted yet, will retry");
+      return;
+    }
+    store.outbox.keepFrom(item, `not deleted: ${result.error}`);
+    log?.warn(about, "message not deleted, it stays");
+  }
+
   private settle(): void {
-    if (this.inFlight.size === 0 && !this.kickQueued) {
+    if (this.quiet()) {
       for (const resolve of this.idleWaiters.splice(0)) resolve();
     }
   }
@@ -189,7 +304,7 @@ export class Outbox {
     const now = clock.now();
     switch (result.status) {
       case "sent":
-        store.outbox.markSent(item.id, now);
+        store.outbox.markSent(item.id, now, result.messageId ?? null);
         this.deps.onSent?.(item, now);
         store.outbox.retryNow(item.siteId, item.channel, now);
         return;
@@ -223,6 +338,8 @@ export class Outbox {
             target: result.target,
             kind: item.kind,
             payload: JSON.parse(item.payloadJson),
+            // Read now: it may have been taken back while it was on its way.
+            retractAt: store.outbox.get(item.id)?.retractAt ?? null,
           },
           now,
         );

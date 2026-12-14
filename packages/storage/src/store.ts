@@ -14,7 +14,21 @@ import {
   type ScheduleStatus,
   type VoltageSample,
 } from "@svitlo/domain";
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Db } from "./db.ts";
 import {
   detectorState,
@@ -814,6 +828,7 @@ export function createStore(db: Db) {
           kind: string;
           payload: unknown;
           dedupeKey?: string;
+          retractAt?: number | null;
         },
         now = Date.now(),
       ): number | null {
@@ -828,6 +843,7 @@ export function createStore(db: Db) {
             dedupeKey: item.dedupeKey ?? null,
             nextAttemptAt: now,
             createdAt: now,
+            retractAt: item.retractAt ?? null,
           })
           .onConflictDoNothing()
           .run();
@@ -847,9 +863,14 @@ export function createStore(db: Db) {
           .limit(limit)
           .all();
       },
-      markSent(id: number, now = Date.now()): void {
+      markSent(id: number, now = Date.now(), messageId: number | null = null): void {
         db.update(notificationOutbox)
-          .set({ status: "sent", sentAt: now, attempts: sql`${notificationOutbox.attempts} + 1` })
+          .set({
+            status: "sent",
+            sentAt: now,
+            messageId,
+            attempts: sql`${notificationOutbox.attempts} + 1`,
+          })
           .where(eq(notificationOutbox.id, id))
           .run();
       },
@@ -909,6 +930,93 @@ export function createStore(db: Db) {
         return (
           db.select().from(notificationOutbox).where(eq(notificationOutbox.id, id)).get() ?? null
         );
+      },
+      /** The first item about something: `key` is its dedupe key up to the target. */
+      firstAbout(key: string): number | null {
+        // A range of the unique index: targets are digits, "-", "_" and plain words.
+        const row = db
+          .select({ id: sql<number | null>`min(${notificationOutbox.id})` })
+          .from(notificationOutbox)
+          .where(
+            and(
+              gte(notificationOutbox.dedupeKey, `${key}|`),
+              lt(notificationOutbox.dedupeKey, `${key}|￿`),
+            ),
+          )
+          .get();
+        return row?.id ?? null;
+      },
+      /**
+       * Take back a site's items of these kinds from `fromId` on, at `at`: sent ones are to be
+       * deleted from the chats, waiting ones never go. Returns how many.
+       */
+      retract(what: {
+        siteId: string;
+        channel: string;
+        kinds: readonly string[];
+        fromId: number;
+        at: number;
+      }): number {
+        return db
+          .update(notificationOutbox)
+          .set({ retractAt: what.at })
+          .where(
+            and(
+              eq(notificationOutbox.siteId, what.siteId),
+              eq(notificationOutbox.channel, what.channel),
+              inArray(notificationOutbox.kind, [...what.kinds]),
+              gte(notificationOutbox.id, what.fromId),
+              inArray(notificationOutbox.status, ["pending", "sent"]),
+              isNull(notificationOutbox.retractAt),
+            ),
+          )
+          .run().changes;
+      },
+      /** Everything still to be taken back, in creation order (a handful at a time). */
+      retracting(): OutboxItem[] {
+        return db
+          .select()
+          .from(notificationOutbox)
+          .where(
+            and(
+              isNotNull(notificationOutbox.retractAt),
+              inArray(notificationOutbox.status, ["pending", "sent"]),
+            ),
+          )
+          .orderBy(asc(notificationOutbox.id))
+          .all();
+      },
+      /** It is gone (or was never sent). */
+      markRetracted(id: number): void {
+        db.update(notificationOutbox)
+          .set({ status: "retracted", retractAt: null })
+          .where(eq(notificationOutbox.id, id))
+          .run();
+      },
+      /** Deleting it failed for now: again at `at`. */
+      retractLater(id: number, error: string, at: number): void {
+        db.update(notificationOutbox)
+          .set({ retractAt: at, lastError: error })
+          .where(eq(notificationOutbox.id, id))
+          .run();
+      },
+      /**
+       * It cannot be deleted, so it stays — and so does what came after it in that chat: a
+       * correction without the news it corrects would make no sense, the news without it would lie.
+       */
+      keepFrom(item: OutboxItem, error: string): void {
+        db.update(notificationOutbox)
+          .set({ retractAt: null, lastError: error })
+          .where(
+            and(
+              eq(notificationOutbox.siteId, item.siteId),
+              eq(notificationOutbox.channel, item.channel),
+              eq(notificationOutbox.target, item.target),
+              gte(notificationOutbox.id, item.id),
+              isNotNull(notificationOutbox.retractAt),
+            ),
+          )
+          .run();
       },
     },
 
