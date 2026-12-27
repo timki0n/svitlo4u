@@ -392,6 +392,28 @@ describe("voltage", () => {
       ),
     ).toEqual([4]);
   });
+
+  it("months of a plug's readings: more than one call can take as arguments", () => {
+    // 2026-12: ЖК 4U's 90 days reached 135 000 readings, and Math.min(...values) threw "Maximum call
+    // stack size exceeded" (the limit is the stack: ~120 000 values, ~500 000 in a worker thread).
+    // Here all of them fall into one month, so its bucket has to manage as well.
+    const range = { start: at("2026-12-01 00:00"), end: at("2027-01-01 00:00") };
+    const many: { t: number; voltage: number }[] = [];
+    for (let t = range.start; t < range.end; t += 4_000)
+      many.push({ t, voltage: 220 + (many.length % 21) - 10 });
+    (many[1234] as { voltage: number }).voltage = 104;
+    (many[56_789] as { voltage: number }).voltage = 267;
+    expect(many.length).toBeGreaterThan(600_000);
+
+    const summary = voltageSummary(many);
+    expect(summary).toMatchObject({ count: many.length, min: 104, max: 267, below: 1, above: 1 });
+    expect(summary.avg).toBeCloseTo(220, 1);
+
+    const months = voltageRollup(many, { range, tz, granularity: "month" });
+    expect(months).toHaveLength(1);
+    expect(months[0]).toMatchObject({ key: "2026-12", count: many.length, min: 104, max: 267 });
+    expect(months[0]?.avg).toBe(summary.avg);
+  });
 });
 
 describe("real schedule history (group 12.1) as planned outages", () => {

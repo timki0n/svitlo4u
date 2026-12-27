@@ -466,6 +466,24 @@ function withPower(samples: readonly VoltageSample[]): VoltageSample[] {
   return samples.filter((s) => s.voltage > VOLTAGE_NO_POWER_MAX);
 }
 
+/**
+ * The least, the greatest and the average in one pass; null without values. Never
+ * Math.min(...values) here: it passes every value as an argument of one call, and a plug gives more
+ * readings in two months than a call can take ("Maximum call stack size exceeded").
+ */
+function minMaxAvg(values: readonly number[]): { min: number; max: number; avg: number } | null {
+  if (values.length === 0) return null;
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  let sum = 0;
+  for (const v of values) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+    sum += v;
+  }
+  return { min, max, avg: sum / values.length };
+}
+
 export type VoltageStats = {
   count: number;
   min: number | null;
@@ -486,11 +504,12 @@ export function voltageSummary(
   const values = withPower(samples).map((s) => s.voltage);
   const below = values.filter((v) => v < low).length;
   const above = values.filter((v) => v > high).length;
+  const { min, max, avg } = minMaxAvg(values) ?? { min: null, max: null, avg: null };
   return {
     count: values.length,
-    min: values.length ? Math.min(...values) : null,
-    max: values.length ? Math.max(...values) : null,
-    avg: values.length ? values.reduce((s, v) => s + v, 0) / values.length : null,
+    min,
+    max,
+    avg,
     below,
     above,
     belowShare: values.length ? below / values.length : 0,
@@ -521,14 +540,8 @@ export function voltageRollup(
         values.push((inRange[i] as VoltageSample).voltage);
       i++;
     }
-    if (values.length === 0) continue;
-    result.push({
-      ...bucket,
-      count: values.length,
-      min: Math.min(...values),
-      max: Math.max(...values),
-      avg: values.reduce((s, v) => s + v, 0) / values.length,
-    });
+    const stats = minMaxAvg(values);
+    if (stats) result.push({ ...bucket, count: values.length, ...stats });
   }
   return result;
 }

@@ -11,6 +11,7 @@ import {
 } from "./api.ts";
 import { addDays, duration, shortDate, zoned } from "./format.ts";
 import { Guard } from "./Guard.tsx";
+import { settled } from "./settled.ts";
 import { Header, Icon, Segmented, SiteName } from "./ui.tsx";
 
 const PERIODS = [
@@ -20,19 +21,22 @@ const PERIODS = [
 ] as const;
 type Period = (typeof PERIODS)[number][0];
 
-type Data = {
-  summary: Summary;
-  daily: Daily;
-  pvf: PlanVsFact;
-  heatmap: Heatmap;
-  voltage: VoltageStats;
-  changes: ScheduleChanges;
+/** A loaded period of a building: a part is null when its request failed. */
+export type Loaded = {
+  siteId: string;
+  from: string;
+  to: string;
+  summary: Summary | null;
+  daily: Daily | null;
+  pvf: PlanVsFact | null;
+  heatmap: Heatmap | null;
+  voltage: VoltageStats | null;
+  changes: ScheduleChanges | null;
 };
 
 export function HistoryScreen({ site, now }: { site: Site | null; now: number }) {
   const [period, setPeriod] = useState<Period>("30");
-  const [data, setData] = useState<Data | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
   const today = site ? zoned(now, site.tz).date : null;
   const from = today ? addDays(today, -(Number(period) - 1)) : null;
 
@@ -40,65 +44,89 @@ export function HistoryScreen({ site, now }: { site: Site | null; now: number })
     if (!site || !today || !from) return;
     const ctrl = new AbortController();
     const s = ctrl.signal;
-    setFailed(false);
-    Promise.all([
-      api.summary(site.id, from, today, s),
-      api.daily(site.id, from, today, s),
-      api.planVsFact(site.id, from, today, s),
-      api.heatmap(site.id, from, today, s),
-      api.voltage(site.id, from, today, s),
-      api.scheduleChanges(site.id, from, today, s),
-    ])
-      .then(([summary, daily, pvf, heatmap, voltage, changes]) =>
-        setData({ summary, daily, pvf, heatmap, voltage, changes }),
-      )
-      .catch((e: unknown) => {
-        if (!s.aborted) {
-          console.error(e);
-          setFailed(true);
-        }
-      });
+    settled(
+      {
+        summary: api.summary(site.id, from, today, s),
+        daily: api.daily(site.id, from, today, s),
+        pvf: api.planVsFact(site.id, from, today, s),
+        heatmap: api.heatmap(site.id, from, today, s),
+        voltage: api.voltage(site.id, from, today, s),
+        changes: api.scheduleChanges(site.id, from, today, s),
+      },
+      (e) => {
+        if (!s.aborted) console.error(e);
+      },
+    ).then((parts) => {
+      if (!s.aborted) setLoaded({ siteId: site.id, from, to: today, ...parts });
+    });
     return () => ctrl.abort();
   }, [site, today, from]);
+
+  // While the next period loads, the previous one stays, under its own dates.
+  const shown = loaded?.siteId === site?.id ? loaded : null;
+  const dates = shown ?? (from && today ? { from, to: today } : null);
 
   return (
     <main className="screen">
       <Header>{site && <SiteName name={site.name} />}</Header>
       <h1 className="sr-only">Історія</h1>
       <Segmented label="Період" value={period} onChange={setPeriod} options={PERIODS} />
-      {from && today && (
+      {dates && (
         <p className="muted" style={{ marginTop: -4, fontSize: 13 }}>
-          {shortDate(from)} — {shortDate(today)}
+          {shortDate(dates.from)} — {shortDate(dates.to)}
         </p>
       )}
-      {failed && (
-        <p className="notice" role="status">
-          <Icon name="offline" size={16} />
-          Не вдалося завантажити історію
-        </p>
-      )}
-      {!data ? (
-        <div className="skeleton" style={{ minHeight: 600 }} aria-busy="true" />
+      {shown ? (
+        <HistoryCards loaded={shown} />
       ) : (
-        <>
-          <Guard>
-            <Tiles summary={data.summary} />
-          </Guard>
-          <Guard>
-            <DailyChart daily={data.daily} changes={data.changes} />
-          </Guard>
-          <Guard>
-            <PlanCard pvf={data.pvf} />
-          </Guard>
-          <Guard>
-            <HeatmapCard heatmap={data.heatmap} />
-          </Guard>
-          <Guard>
-            <VoltageCard voltage={data.voltage} />
-          </Guard>
-        </>
+        <div className="skeleton" style={{ minHeight: 600 }} aria-busy="true" />
       )}
     </main>
+  );
+}
+
+/** The cards of a period. One whose request failed says so in its place, the others show theirs. */
+export function HistoryCards({ loaded }: { loaded: Loaded }) {
+  const { summary, daily, pvf, heatmap, voltage, changes } = loaded;
+  if (![summary, daily, pvf, heatmap, voltage, changes].some(Boolean))
+    return (
+      <p className="notice" role="status">
+        <Icon name="offline" size={16} />
+        Не вдалося завантажити історію
+      </p>
+    );
+  return (
+    <>
+      <Guard>{summary ? <Tiles summary={summary} /> : <FailedCard title="Підсумок" />}</Guard>
+      <Guard>
+        {daily ? (
+          <DailyChart daily={daily} changes={changes} />
+        ) : (
+          <FailedCard title="Години без світла по днях" />
+        )}
+      </Guard>
+      <Guard>{pvf ? <PlanCard pvf={pvf} /> : <FailedCard title="Як справджувався графік" />}</Guard>
+      <Guard>
+        {heatmap ? (
+          <HeatmapCard heatmap={heatmap} />
+        ) : (
+          <FailedCard title="Коли найчастіше без світла" />
+        )}
+      </Guard>
+      <Guard>{voltage ? <VoltageCard voltage={voltage} /> : <FailedCard title="Напруга" />}</Guard>
+    </>
+  );
+}
+
+/** Stands in for a card whose request failed, under the card's own title. */
+function FailedCard({ title }: { title: string }) {
+  return (
+    <section className="card" aria-label={title}>
+      <h2 className="card-title">{title}</h2>
+      <p className="muted" role="status" style={{ fontSize: 13 }}>
+        Не вдалося завантажити. Спробуйте трохи пізніше.
+      </p>
+    </section>
   );
 }
 
@@ -141,11 +169,12 @@ const TOP = 14;
 const PLOT = 120;
 const HOUR = 3_600_000;
 
-function DailyChart({ daily, changes }: { daily: Daily; changes: ScheduleChanges }) {
+/** `changes` (null when they did not load) only mark the days of emergency shutdowns. */
+function DailyChart({ daily, changes }: { daily: Daily; changes: ScheduleChanges | null }) {
   const [table, setTable] = useState(false);
   const [hover, setHover] = useState<number | null>(null);
   const buckets = daily.buckets;
-  const emergency = new Set(changes.days.filter((d) => d.hadEmergency).map((d) => d.date));
+  const emergency = new Set(changes?.days.filter((d) => d.hadEmergency).map((d) => d.date));
   const maxH = Math.max(16, ...buckets.map((b) => Math.ceil(b.offMs / HOUR / 4) * 4));
   const slot = (W - AXIS) / Math.max(1, buckets.length);
   const bw = Math.min(24, Math.max(2, slot * 0.72));
@@ -174,6 +203,7 @@ function DailyChart({ daily, changes }: { daily: Daily; changes: ScheduleChanges
             </span>
           </>
         )}
+        {!changes && " · дні екстрених не завантажилися"}
       </p>
       {table ? (
         <table className="data-table">
