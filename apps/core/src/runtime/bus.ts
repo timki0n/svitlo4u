@@ -43,7 +43,11 @@ export type CoreEvents = {
     to: number;
     confirmedBy: "zigbee" | "uptime";
   };
-  "schedule.updated": { siteId: string };
+  /**
+   * Yasno said something new; `changed`: a day got another schedule (often it is the same one,
+   * published again with a later date).
+   */
+  "schedule.updated": { siteId: string; changed: boolean };
   "schedule.notification": { siteId: string; notification: ScheduleNotification };
   "reminder.due": { siteId: string; event: ReminderEvent; power: "on" | "off" | "unknown" };
   "voltage.sample": { siteId: string; t: number; voltage: number };

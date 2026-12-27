@@ -4,13 +4,17 @@
  * published contract cannot drift apart.
  *
  * Conventions: instants are Unix time in milliseconds, calendar dates are local "YYYY-MM-DD" in the
- * site's time zone, durations are milliseconds. Live data is never cached (Cache-Control: no-store).
+ * site's time zone, durations are milliseconds. Live data is never cached (Cache-Control: no-store);
+ * history is counted anew every HISTORY_TTL_MS, sooner when the building's status changes.
  */
 import { SCHEDULE_STATUSES } from "@svitlo/domain";
 import { z } from "zod";
 
 /** Contract version: bump the major for breaking changes (new paths under /api/v2). */
-export const API_VERSION = "1.10.0";
+export const API_VERSION = "1.10.1";
+
+/** An answer about the history is kept for all its readers this long (routes.ts). */
+export const HISTORY_TTL_MS = 5 * 60_000;
 
 const ms = z.number().describe("Unix time, ms");
 const duration = z.number().describe("Duration, ms");
@@ -716,12 +720,18 @@ export function openApiDocument(): Record<string, unknown> {
       version: API_VERSION,
       description:
         "Power state, outage schedules and analytics. Instants are Unix ms, dates are local " +
-        "YYYY-MM-DD in the site's time zone, durations are ms. Responses are not cached.",
+        "YYYY-MM-DD in the site's time zone, durations are ms. Responses are sent with " +
+        "Cache-Control: no-store; history is counted anew every 5 minutes (see the analytics tag).",
     },
     servers: [{ url: "https://svitlo4u.info" }],
     tags: [
       { name: "sites", description: "Live state and schedules" },
-      { name: "analytics", description: "History" },
+      {
+        name: "analytics",
+        description:
+          "History. The same numbers for every reader: counted anew when they are 5 minutes old, or " +
+          "at once when the light goes out or comes back, or the schedule changes.",
+      },
       { name: "meta" },
     ],
     paths,

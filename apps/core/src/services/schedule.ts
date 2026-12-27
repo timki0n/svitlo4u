@@ -77,7 +77,7 @@ export class ScheduleService {
   regroup(site: SiteConfig): void {
     this.trackers.set(site.id, { today: null, tomorrow: null, ready: true });
     this.deps.state.update(site.id, { schedule: null });
-    this.deps.bus.emit("schedule.updated", { siteId: site.id });
+    this.deps.bus.emit("schedule.updated", { siteId: site.id, changed: true });
   }
 
   onYasnoUpdate(update: YasnoUpdate): void {
@@ -132,14 +132,14 @@ export class ScheduleService {
     tracker.tomorrow = tomorrow.state;
 
     const options = { updatedOn: group.updatedOn, source: "poller" as const };
-    store.schedules.saveIfChanged(
+    const newToday = store.schedules.saveIfChanged(
       site.id,
       todayDate,
       { ...group.today, date: todayDate },
       fetchedAt,
       options,
     );
-    store.schedules.saveIfChanged(
+    const newTomorrow = store.schedules.saveIfChanged(
       site.id,
       tomorrowDate,
       { ...group.tomorrow, date: tomorrowDate },
@@ -152,7 +152,7 @@ export class ScheduleService {
       if (result.notification)
         bus.emit("schedule.notification", { siteId: site.id, notification: result.notification });
     }
-    bus.emit("schedule.updated", { siteId: site.id });
+    bus.emit("schedule.updated", { siteId: site.id, changed: newToday || newTomorrow });
   }
 
   private setState(

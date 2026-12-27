@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "svitlo4u API",
-    "version": "1.10.0",
-    "description": "Power state, outage schedules and analytics. Instants are Unix ms, dates are local YYYY-MM-DD in the site's time zone, durations are ms. Responses are not cached."
+    "version": "1.10.1",
+    "description": "Power state, outage schedules and analytics. Instants are Unix ms, dates are local YYYY-MM-DD in the site's time zone, durations are ms. Responses are sent with Cache-Control: no-store; history is counted anew every 5 minutes (see the analytics tag)."
   },
   "servers": [
     {
@@ -17,7 +17,7 @@
     },
     {
       "name": "analytics",
-      "description": "History"
+      "description": "History. The same numbers for every reader: counted anew when they are 5 minutes old, or at once when the light goes out or comes back, or the schedule changes."
     },
     {
       "name": "meta"

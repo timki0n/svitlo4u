@@ -24,13 +24,16 @@ import {
 import type { Store } from "@svitlo/storage";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import type { Bus } from "../runtime/bus.ts";
 import type { Clock } from "../runtime/clock.ts";
 import { lastFixedSchedule } from "../services/schedule.ts";
 import type { SiteStateStore } from "../services/state.ts";
 import { NO_WEATHER, type WeatherNow } from "../services/weather.ts";
 import type { WrappedService } from "../services/wrapped.ts";
 import { defaultSite, type SiteConfig } from "../sites-config.ts";
+import { AnswerCache } from "./answers.ts";
 import {
+  HISTORY_TTL_MS,
   openApiDocument,
   type RangeQuery,
   type ResponseOf,
@@ -46,6 +49,7 @@ export type ApiDeps = {
   state: SiteStateStore;
   store: Store;
   clock: Clock;
+  bus: Bus;
   /** The weather now (Open-Meteo); absent: nothing falls. */
   weather?: () => WeatherNow;
   /** «Світловий рік»: a building's last 365 days, counted once a day. */
@@ -55,6 +59,8 @@ export type ApiDeps = {
 };
 
 const DAY = 86_400_000;
+/** Kept history answers: «Історія» asks 18 different ones about a building a day (6 × 3 periods). */
+const HISTORY_ANSWERS_MAX = 200;
 export const MAX_RANGE_DAYS = 400;
 export const MAX_HOURLY_RANGE_DAYS = 31;
 
@@ -98,7 +104,7 @@ export function dateRange(
 }
 
 export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
-  const { state, store, clock } = deps;
+  const { state, store, clock, bus } = deps;
   const sites = { has: (id: string) => deps.sites.some((s) => s.id === id) };
   const openapi = openApiDocument();
 
@@ -129,6 +135,29 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
         });
       }
     });
+  }
+
+  // History is counted once for all its readers (contract.ts tells them so). An outage and a
+  // schedule are stored before their event, so an answer counted after it has them.
+  const history = new AnswerCache({
+    ttlMs: HISTORY_TTL_MS,
+    max: HISTORY_ANSWERS_MAX,
+    now: () => clock.now(),
+  });
+  bus.on("power.changed", (e) => history.drop(e.siteId));
+  bus.on("power.false-alarm", (e) => history.drop(e.siteId));
+  bus.on("schedule.updated", (e) => {
+    if (e.changed) history.drop(e.siteId);
+  });
+
+  function bindHistory<
+    K extends "summary" | "daily" | "heatmap" | "planVsFact" | "voltage" | "scheduleChanges",
+  >(key: K, handler: (input: Input<Routes[K]>, now: number) => ResponseOf<K>): void {
+    bind(key, (input, now) =>
+      history.get(input.params.siteId, `${key} ${JSON.stringify(input.query)}`, () =>
+        handler(input, now),
+      ),
+    );
   }
 
   const site = (siteId: string) => deps.sites.find((s) => s.id === siteId) as SiteConfig;
@@ -171,7 +200,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     };
   });
 
-  bind("summary", ({ params, query }, now) => {
+  bindHistory("summary", ({ params, query }, now) => {
     const { range } = dateRange(query, site(params.siteId).tz, now);
     return {
       siteId: params.siteId,
@@ -180,7 +209,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     };
   });
 
-  bind("daily", ({ params, query }, now) => {
+  bindHistory("daily", ({ params, query }, now) => {
     const { tz } = site(params.siteId);
     const { range } = dateRange(query, tz, now);
     return {
@@ -204,7 +233,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     return plannedWindows(days, site(siteId).tz);
   };
 
-  bind("heatmap", ({ params, query }, now) => {
+  bindHistory("heatmap", ({ params, query }, now) => {
     const { tz } = site(params.siteId);
     const r = dateRange(query, tz, now);
     const past = { start: r.range.start, end: Math.max(r.range.start, Math.min(r.range.end, now)) };
@@ -220,7 +249,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     };
   });
 
-  bind("planVsFact", ({ params, query }, now) => {
+  bindHistory("planVsFact", ({ params, query }, now) => {
     const s = site(params.siteId);
     const r = dateRange(query, s.tz, now);
     const outages = records(params.siteId, r.range);
@@ -246,7 +275,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     return { siteId: params.siteId, range: r.range, ...result, cancelledByEmergency };
   });
 
-  bind("voltage", ({ params, query }, now) => {
+  bindHistory("voltage", ({ params, query }, now) => {
     const { tz } = site(params.siteId);
     const max = query.granularity === "hour" ? MAX_HOURLY_RANGE_DAYS : MAX_RANGE_DAYS;
     const { range } = dateRange(query, tz, now, max);
@@ -260,7 +289,7 @@ export function registerApi(app: FastifyInstance, deps: ApiDeps): void {
     };
   });
 
-  bind("scheduleChanges", ({ params, query }, now) => {
+  bindHistory("scheduleChanges", ({ params, query }, now) => {
     const { tz } = site(params.siteId);
     const r = dateRange(query, tz, now);
     return {

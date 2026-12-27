@@ -303,6 +303,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
     state,
     store,
     clock,
+    bus,
     wrapped,
     weather: () => weather?.now() ?? NO_WEATHER,
     strict: deps.strictApi ?? Boolean(process.env.VITEST),

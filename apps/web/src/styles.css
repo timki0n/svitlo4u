@@ -1051,6 +1051,53 @@ a {
   box-shadow: var(--inset-sm);
 }
 
+/* «Історія»: the numbers of a block, spaced as the card itself. They come up out of the well they
+   were awaited in; the ones of another period fade out first (block.ts, LEAVE_MS), and the well
+   shows in their place only when the answer takes longer than that. */
+.numbers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-radius: 11px;
+  transition:
+    background-color 0.4s,
+    box-shadow 0.4s;
+}
+
+.numbers > * {
+  transition:
+    opacity 0.15s,
+    visibility 0.15s;
+  animation: numbers-come 0.4s ease-out;
+}
+
+.awaited {
+  background: var(--well);
+  box-shadow: var(--inset-sm);
+  transition-delay: 0.15s;
+}
+
+/* hidden, not only faded: a screen reader must not read them under the new dates either */
+.awaited > * {
+  opacity: 0;
+  visibility: hidden;
+}
+
+@keyframes numbers-come {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .numbers,
+  .numbers > * {
+    transition: none;
+    animation: none;
+  }
+}
+
 /* ── picture for Telegram (#/render/…) ──────────────────────────────────────────────────── */
 
 .render {

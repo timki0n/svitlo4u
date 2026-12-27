@@ -493,6 +493,150 @@ describe("API v1", () => {
     ]);
   });
 
+  describe("history is counted once for all its readers", () => {
+    const range = "from=2026-11-08&to=2026-11-10";
+    const ask = async (c: Core, what: string, days = range) =>
+      (await get(c, `/api/v1/sites/4u/analytics/${what}?${days}`)).body;
+    /** A reading nothing is told about: only counting anew shows it. */
+    const reading = (c: Core, voltage: number) =>
+      c.store.voltage.add("4u", [{ t: at("2026-11-08", "09:00") + voltage, voltage }]);
+    const lowest = async (c: Core) => (await ask(c, "voltage")).summary.min;
+    /** The ESP never reports here: after 20 s the core decides there is no light, then all is quiet. */
+    const quiet = async () => {
+      const c = await start();
+      clock.advanceBy(30_000);
+      expect(c.state.get("4u").power).toBe("off");
+      seed(c);
+      return c;
+    };
+
+    it("the same answer for 5 minutes, then a new one", async () => {
+      const c = await quiet();
+      const first = await ask(c, "voltage");
+      expect(first.summary.min).toBe(204);
+      reading(c, 180);
+      clock.advanceBy(5 * 60_000 - 1);
+      expect(await ask(c, "voltage")).toEqual(first);
+      clock.advanceBy(1);
+      expect(await lowest(c)).toBe(180);
+    });
+
+    it("other days are another question; a refused one is refused every time", async () => {
+      const c = await start();
+      seed(c);
+      expect((await ask(c, "summary")).outages).toBe(3);
+      expect((await ask(c, "summary", "from=2026-11-10&to=2026-11-10")).outages).toBe(1);
+      expect((await ask(c, "daily")).buckets).toHaveLength(3);
+      expect((await ask(c, "daily", `${range}&granularity=week`)).buckets).toHaveLength(2);
+      const refused = "/api/v1/sites/4u/analytics/summary?from=2026-11-10&to=2026-11-08";
+      expect((await get(c, refused)).status).toBe(400);
+      expect((await get(c, refused)).status).toBe(400);
+    });
+
+    it("the light goes out and comes back: every number at once, not 5 minutes later", async () => {
+      const c = await start();
+      const power = c.power.get("4u");
+      const beat = (up: number) =>
+        power?.onHeartbeat({
+          siteId: "4u",
+          deviceId: "esp-4u",
+          t: clock.now(),
+          up,
+          boot: `b${clock.now() - up * 1000}`,
+          resetReason: "poweron",
+          transport: "udp",
+          remote: "x",
+        });
+      for (let s = 0; s < 5; s++) {
+        clock.advanceBy(1000);
+        beat(7200 + s);
+      }
+      expect((await ask(c, "summary")).outages).toBe(0);
+      expect((await ask(c, "daily")).buckets[2].outages).toBe(0);
+
+      clock.advanceBy(60_000); // the ESP is silent: no light
+      expect(c.state.get("4u").power).toBe("off");
+      expect((await ask(c, "summary")).outages).toBe(1);
+      expect((await ask(c, "daily")).buckets[2].outages).toBe(1);
+
+      // while it lasts, the outage grows in steps of 5 minutes, and ends exactly when it ends
+      const during = (await ask(c, "summary")).offMs;
+      clock.advanceBy(120_000);
+      expect((await ask(c, "summary")).offMs).toBe(during);
+      beat(1);
+      expect(c.state.get("4u").power).toBe("on");
+      const after = (await ask(c, "summary")).offMs;
+      expect(after).toBeGreaterThan(during + 100_000);
+      clock.advanceBy(10_000);
+      expect((await ask(c, "summary")).offMs).toBe(after);
+    });
+
+    it("a false alarm leaves the numbers at once", async () => {
+      const c = await start();
+      seed(c);
+      expect((await ask(c, "summary")).outages).toBe(3);
+      const outageStartedAt = at("2026-11-10", "08:05");
+      const detectedAt = at("2026-11-10", "12:59");
+      c.store.power.record("4u", { type: "false-alarm", outageStartedAt, detectedAt }, detectedAt);
+      expect((await ask(c, "summary")).outages).toBe(3);
+      c.bus.emit("power.false-alarm", { siteId: "4u", outageStartedAt, detectedAt });
+      expect((await ask(c, "summary")).outages).toBe(2);
+    });
+
+    it("another schedule counts at once, the same one again changes nothing", async () => {
+      const c = await quiet();
+      const poll = () => Promise.all(c.pollers.map((p) => p.pollOnce()));
+      expect(await lowest(c)).toBe(204);
+      expect((await ask(c, "schedule-changes")).totals.emergencyDays).toBe(0);
+      expect((await ask(c, "plan-vs-fact")).cancelledByEmergency).toEqual([]);
+      reading(c, 180);
+
+      // Yasno publishes the same days again, only later: still the kept answer
+      yasnoBody = YASNO.replace("2026-11-09T18:00:00", "2026-11-10T10:00:00");
+      clock.advanceBy(30_000);
+      expect((await poll()).map((outcome) => outcome.kind)).toEqual(["changed"]);
+      expect(await lowest(c)).toBe(204);
+
+      const emergency = (date: string) => ({
+        slots: [],
+        date: `${date}T00:00:00+02:00`,
+        status: "EmergencyShutdowns",
+      });
+      yasnoBody = JSON.stringify({
+        "12.1": {
+          today: emergency("2026-11-10"),
+          tomorrow: emergency("2026-11-11"),
+          updatedOn: "2026-11-10T05:00:00+00:00",
+        },
+      });
+      clock.advanceBy(30_000);
+      await poll();
+      expect((await ask(c, "schedule-changes")).totals.emergencyDays).toBe(1);
+      // the window that has begun by now (08–12), not tonight's
+      expect((await ask(c, "plan-vs-fact")).cancelledByEmergency).toHaveLength(1);
+      expect(await lowest(c)).toBe(180);
+    });
+
+    it("another building's change does not touch this one's answers", async () => {
+      const c = await start();
+      seed(c);
+      expect(await lowest(c)).toBe(204);
+      reading(c, 180);
+      const now = clock.now();
+      c.bus.emit("power.changed", {
+        siteId: "other",
+        state: "off",
+        at: now,
+        detectedAt: now,
+        reason: "probe-timeout",
+        approximate: false,
+        previous: "on",
+        previousSince: null,
+      });
+      expect(await lowest(c)).toBe(204);
+    });
+  });
+
   it("rate limit per client address (CF-Connecting-IP behind the tunnel)", async () => {
     const c = await start({ API_RATE_PER_MINUTE: "2" }); // burst 1, then 1 per 30 s
     const ip = (address: string) => ({ "cf-connecting-ip": address });
