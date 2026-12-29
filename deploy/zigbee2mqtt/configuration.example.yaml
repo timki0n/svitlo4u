@@ -29,6 +29,8 @@ advanced:
   pan_id: GENERATE
   ext_pan_id: GENERATE
   log_level: info
+  # Say nothing from memory at the start: a word from the plug means there is power (see README).
+  cache_state_send_on_startup: false
 
 availability:
   enabled: true

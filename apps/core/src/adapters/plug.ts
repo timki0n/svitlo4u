@@ -1,8 +1,8 @@
 /**
- * Zigbee plug adapter over zigbee2mqtt. Every state message from a configured plug becomes a
- * detector "plug" input (the plug is mains-powered: any message means power). Probes read
- * haElectricalMeasurement.rmsVoltage — this TS011F does not support `get voltage`, and the answer
- * arrives as an ordinary state message.
+ * Zigbee plug adapter over zigbee2mqtt. Every state message a configured plug caused becomes a
+ * detector "plug" input (the plug is mains-powered: any word from it means power); a state
+ * zigbee2mqtt sends from its own memory does not. Probes read haElectricalMeasurement.rmsVoltage —
+ * this TS011F does not support `get voltage`, and the answer arrives as an ordinary state message.
  */
 import type { PlugDeviceConfig } from "../sites-config.ts";
 
@@ -31,6 +31,8 @@ export function startPlugAdapter(options: {
   plugs: readonly PlugDeviceConfig[];
   baseTopic?: string;
   onPlug: (event: PlugEvent) => void;
+  /** A state of the site's plug from zigbee2mqtt's memory was ignored (for the log). */
+  onRemembered?: (siteId: string) => void;
   onBridgeState?: (online: boolean) => void;
   now?: () => number;
 }): PlugAdapter {
@@ -57,14 +59,28 @@ export function startPlugAdapter(options: {
     }
     const plug = byTopic.get(topic);
     if (!plug) return;
-    let voltage: number | null = null;
+    let state: { voltage?: unknown; linkquality?: unknown } | null;
     try {
-      const body = JSON.parse(payload.toString()) as Record<string, unknown>;
-      if (typeof body.voltage === "number" && Number.isFinite(body.voltage)) voltage = body.voltage;
+      state = JSON.parse(payload.toString());
     } catch {
       return; // not a state message
     }
-    options.onPlug({ siteId: plug.siteId, deviceId: plug.id, t: now(), voltage });
+    if (typeof state !== "object" || state === null) return;
+    // zigbee2mqtt adds the link quality of the last frame it heard from the plug since its own
+    // start. Without one it has not heard the plug yet and speaks from memory: at its start it sends
+    // every device's last known state (cache_state_send_on_startup). On 2026-12-30 the server
+    // rebooted 12 h into an outage, and that state went out to everyone as the light's return.
+    if (typeof state.linkquality !== "number") {
+      options.onRemembered?.(plug.siteId);
+      return;
+    }
+    const { voltage } = state;
+    options.onPlug({
+      siteId: plug.siteId,
+      deviceId: plug.id,
+      t: now(),
+      voltage: typeof voltage === "number" && Number.isFinite(voltage) ? voltage : null,
+    });
   });
 
   return {

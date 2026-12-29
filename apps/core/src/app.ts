@@ -368,6 +368,7 @@ export async function startCore(config: CoreConfig, deps: CoreDeps = {}): Promis
       plugs,
       now: () => clock.now(),
       onPlug: (event) => power.get(event.siteId)?.onPlug(event),
+      onRemembered: (site) => log.info({ site }, "plug state from zigbee2mqtt's memory ignored"),
       onBridgeState: (online) => bus.emit("zigbee.bridge", { online }),
     });
     // The broker gone means zigbee2mqtt is gone for us too (its "offline" never reaches us).

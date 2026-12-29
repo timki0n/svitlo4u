@@ -28,8 +28,11 @@ class FakeMqtt extends EventEmitter {
   publish(topic: string) {
     // The plug answers a read only while it has power.
     if (topic === "zigbee2mqtt/4u-plug/set" && this.mains) {
-      this.emit("message", "zigbee2mqtt/4u-plug", Buffer.from('{"voltage":231,"state":"ON"}'));
+      this.say("4u-plug", '{"linkquality":182,"state":"ON","voltage":231}');
     }
+  }
+  say(topic: string, payload: string) {
+    this.emit("message", `zigbee2mqtt/${topic}`, Buffer.from(payload));
   }
   end() {}
 }
@@ -144,6 +147,61 @@ describe("core (integration)", () => {
     expect(c.state.get("4u").schedule?.today.status).toBe("EmergencyShutdowns");
     const health = await c.app.inject({ method: "GET", url: "/health" });
     expect(health.statusCode).toBe(200);
+  });
+
+  it("the server restarts during an outage: the plug's state from before it is not the light's return", async () => {
+    // 2026-12-30: the Pi rebooted 12 h into an outage. zigbee2mqtt at its start sent the plug's last
+    // known state, and the core announced the light's return, then an outage 34 s later.
+    const T0 = Date.UTC(2026, 11, 29, 10, 15, 0);
+    let clock = new ManualClock(T0);
+    let mqtt = new FakeMqtt();
+    const before = await start(sitesYaml(true), clock, mqtt);
+    clock.advanceTo(T0); // first keep-alive read → plug usable
+    const esp = sender(before.udp?.port ?? 0);
+    for (let s = 1; s <= 5; s++) {
+      clock.advanceTo(T0 + s * 1000);
+      await esp.send("b1", 1000 + s);
+      await until(() => before.state.get("4u").lastEspAt === T0 + s * 1000);
+    }
+    esp.close();
+    mqtt.mains = false;
+    clock.advanceTo(T0 + 20_000);
+    expect(before.state.get("4u")).toMatchObject({ power: "off", since: T0 + 5000 });
+    await before.stop();
+    core = null;
+
+    const T1 = T0 + 12 * 3_600_000;
+    clock = new ManualClock(T1);
+    mqtt = new FakeMqtt();
+    mqtt.mains = false;
+    const c = await start(sitesYaml(true), clock, mqtt);
+    const events: CoreEvents["power.changed"][] = [];
+    c.bus.on("power.changed", (e) => {
+      events.push(e);
+    });
+    const outages = () => c.store.outages.list("4u", { start: T0, end: T1 + 3_600_000 });
+    // What zigbee2mqtt said that night, in this order (its log).
+    clock.advanceTo(T1 + 30_000);
+    mqtt.emit("connect");
+    mqtt.say("bridge/state", '{"state":"online"}');
+    mqtt.say("4u-plug/availability", '{"state":"offline"}');
+    mqtt.say(
+      "4u-plug",
+      '{"child_lock":"UNLOCK","countdown":0,"current":56,"energy":0.18,"indicator_mode":"on","power":1,"power_outage_memory":"on","state":"ON","voltage":185}',
+    );
+    clock.advanceTo(T1 + 10 * 60_000);
+    expect(events).toEqual([]);
+    expect(c.state.get("4u")).toMatchObject({ power: "off", since: T0 + 5000, lastVoltage: null });
+    expect(outages()).toEqual([{ start: T0 + 5000, end: null, falseAlarm: false }]);
+    expect(c.store.voltage.list("4u", { start: T0 + 60_000, end: T1 + 3_600_000 })).toEqual([]);
+
+    // The plug's own first word once it has power is believed at once.
+    clock.advanceTo(T1 + 20 * 60_000);
+    mqtt.mains = true;
+    mqtt.say("4u-plug/availability", '{"state":"online"}');
+    mqtt.say("4u-plug", '{"countdown":0,"linkquality":222,"state":"ON","voltage":214}');
+    expect(events).toMatchObject([{ state: "on", at: T1 + 20 * 60_000, reason: "plug" }]);
+    expect(outages()).toEqual([{ start: T0 + 5000, end: T1 + 20 * 60_000, falseAlarm: false }]);
   });
 
   it("real timers: ESP-only site detects an outage after its configured silence", async () => {

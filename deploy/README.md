@@ -65,6 +65,16 @@ Notes from measuring the real plug: `get voltage` is not supported, so the core 
 2.5–3 s. The plug ignores reporting settings and can stay silent for an hour, so the core reads it
 every minute. zigbee2mqtt availability does not notice the plug disappearing — the core's reads do.
 
+zigbee2mqtt remembers every device's last state and by default sends it when it starts. A server
+rebooted during an outage would then look like the plug answering, that is like the light's return
+(2026-12-30). Two things prevent it: `cache_state_send_on_startup: false` in the example config, and
+the core, which believes only messages with a `linkquality` — zigbee2mqtt adds it once it has heard
+the plug since its own start, so never filter that attribute out. On an install set up earlier:
+
+```bash
+mosquitto_pub -t zigbee2mqtt/bridge/request/options -m '{"options":{"advanced":{"cache_state_send_on_startup":false}}}'
+```
+
 After a power loss zigbee2mqtt may lose a device from `zigbee2mqtt/database.db` (log: `Corrupted
 database line`, `Currently 0 devices are joined`, then `Entity '4u-plug' is unknown`). The plug
 stays paired in the coordinator, so its record is enough: stop zigbee2mqtt, keep the broken file
